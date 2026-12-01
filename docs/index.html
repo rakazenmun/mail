@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>WNBase Mail</title>
+  <link rel="stylesheet" href="./mail.css">
+  <script type="module" src="./mail.mjs"></script>
+</head>
+<body>
+  <main id="auth" class="auth">
+    <div class="auth-panel">
+      <h1>WNBase Mail</h1>
+      <p id="auth-status" role="status">Opening your mailbox…</p>
+      <div id="sign-in"></div>
+      <button id="auth-sign-out" class="outline" hidden>Sign out</button>
+    </div>
+  </main>
+  <div id="mail" class="mail" hidden>
+    <nav class="sidebar" aria-label="Mailbox folders">
+      <strong class="brand">WNBase Mail</strong>
+      <button id="compose" class="primary compose">Compose</button>
+      <div class="folders">
+        <button class="folder" data-folder="inbox" aria-current="page">Inbox</button>
+        <button class="folder" data-folder="sent">Sent</button>
+      </div>
+      <div class="account">
+        <span id="mailbox"></span>
+        <button id="sign-out">Sign out</button>
+      </div>
+    </nav>
+    <section class="inbox" aria-labelledby="folder-heading">
+      <header class="list-header">
+        <div class="list-title">
+          <h1 id="folder-heading">Inbox</h1>
+          <button id="refresh" class="outline">Refresh</button>
+        </div>
+        <input id="search" type="search" aria-label="Search mail" placeholder="Search mail" autocomplete="off">
+      </header>
+      <div id="messages" class="messages" aria-label="Messages"></div>
+      <button id="more" class="outline more" hidden>Load more</button>
+    </section>
+    <section id="reader" class="reader" aria-label="Selected message">
+      <button id="back" class="outline back">Back to messages</button>
+      <p id="reading-status" class="muted">Select a message to read it.</p>
+      <article id="message" hidden>
+        <h2 id="subject"></h2>
+        <div class="message-header">
+          <div class="message-addresses">
+            <div id="sender"></div>
+            <div id="recipients" class="muted"></div>
+          </div>
+          <time id="time" class="muted"></time>
+        </div>
+        <div id="body" class="body"></div>
+        <ul id="attachments" class="attachments" aria-label="Attachments"></ul>
+        <button id="reply" class="outline">Reply</button>
+      </article>
+    </section>
+    <output id="notice" class="notice" aria-live="polite" hidden></output>
+  </div>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="write">
+      <header class="editor-header">
+        <h2 id="editor-title">New message</h2>
+        <button id="close-editor" type="button" aria-label="Close compose">×</button>
+      </header>
+      <div class="editor-fields">
+        <div class="field"><span>From</span><span id="from"></span></div>
+        <label class="field"><span>To</span><input id="to" required autocomplete="off" placeholder="Separate addresses with commas"></label>
+        <label class="field"><span>Subject</span><input id="draft-subject" required maxlength="260"></label>
+        <textarea id="draft-body" aria-label="Message" required maxlength="100000" placeholder="Write your message"></textarea>
+      </div>
+      <footer class="editor-footer">
+        <button id="send" type="submit" class="primary">Send</button>
+        <p id="send-error" role="status"></p>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>

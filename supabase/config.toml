@@ -1,0 +1,5 @@
+project_id = "wnbase-mail"
+
+[functions.wnbase-mail]
+verify_jwt = false
+entrypoint = "./functions/wnbase-mail/index.js"
