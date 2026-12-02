@@ -149,7 +149,9 @@ async function sendMessage(mailbox, input) {
       ])].join(" ");
     }
   }
-  await resend("/emails", { from: mailbox, to, subject, text: body, headers }, "send/" + mailbox + "/" + id);
+  await resend("/emails", {
+    from: mailbox, reply_to: mailbox, to, subject, text: body, headers,
+  }, "send/" + mailbox + "/" + id);
   const [sent] = await sql`insert into wnbase_mail.messages
     (mailbox, folder, delivery_key, from_address, recipients, subject, body, read_at)
     values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body}, now())

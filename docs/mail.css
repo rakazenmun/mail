@@ -110,3 +110,37 @@ textarea { display: block; resize: vertical; width: 100%; min-height: 160px; pad
   .editor-fields { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); min-height: 0; }
   textarea { min-height: 0; resize: none; }
 }
+
+.account {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 10px;
+  padding: 14px 5px 0;
+  border-top: 1px solid #ffffff29;
+}
+.account-avatar { display: block; border-radius: 50%; object-fit: cover; background: var(--nav-selected); }
+.account-details { display: grid; min-width: 0; gap: 1px; }
+#account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#mailbox { font-size: .78rem; color: #c8d5e5; }
+.account button { grid-column: 2; padding: 4px 0; }
+.account-avatar[hidden] + .account-details { grid-column: 2; }
+.list-header { padding-block: 16px 14px; }
+.row { padding-block: 11px; }
+.row:not(.unread) .row-person { font-weight: 550; }
+#reading-status { max-width: 45ch; margin-top: 12px; }
+.auth-panel h1 { margin-bottom: 12px; }
+.auth-panel:has(#continue-sign-in:not([hidden])) {
+  background: #fff;
+  padding: 26px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+@media (max-width: 720px) {
+  .account {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 8px 0 0;
+  }
+  .account-avatar { width: 30px; height: 30px; }
+  .account button { grid-column: 3; }
+}

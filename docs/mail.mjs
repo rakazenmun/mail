@@ -9,6 +9,10 @@ const state = {
 };
 let searchTimer;
 let noticeTimer;
+let signingOut = false;
+let signInMounted = false;
+const homeUrl = location.origin + location.pathname;
+const signedOutUrl = homeUrl + "?signed-out=1";
 
 function makeNode(tag, value, className) {
   const element = document.createElement(tag);
@@ -97,21 +101,23 @@ function selectRow() {
   }
 }
 
-async function refresh(loadMore = false) {
+async function refresh(loadMore = false, background = false) {
   const version = ++state.listVersion;
   const params = new URLSearchParams({ folder: state.folder, q: byId("search").value.trim() });
   if (loadMore) params.set("before", state.next);
   byId("refresh").disabled = true;
   byId("more").disabled = true;
-  if (!loadMore && !state.messages.length) renderList("Loading messages…");
+  if (!background && !loadMore && !state.messages.length) renderList("Loading messages…");
   try {
     const page = await get("/messages?" + params);
     if (version !== state.listVersion) return;
+    if (background && JSON.stringify(state.messages) === JSON.stringify(page.messages) &&
+        state.next === page.next) return;
     state.messages = loadMore ? [...state.messages, ...page.messages] : page.messages;
     state.next = page.next;
     renderList();
   } catch (error) {
-    if (version !== state.listVersion) return;
+    if (version !== state.listVersion || background) return;
     if (loadMore) notify(error.message);
     else renderList(error.message);
   } finally {
@@ -289,16 +295,46 @@ byId("compose").addEventListener("click", () => compose());
 byId("reply").addEventListener("click", () => compose(state.current));
 byId("close-editor").addEventListener("click", () => editor.close());
 editor.addEventListener("cancel", (event) => { if (state.sending) event.preventDefault(); });
+function showSignIn() {
+  if (signInMounted) return;
+  signInMounted = true;
+  byId("continue-sign-in").hidden = true;
+  byId("auth-status").hidden = true;
+  state.clerk.mountSignIn(byId("sign-in"), {
+    routing: "hash", forceRedirectUrl: homeUrl,
+  });
+}
+
+byId("continue-sign-in").addEventListener("click", () => location.replace(homeUrl));
 for (const id of ["sign-out", "auth-sign-out"]) {
   byId(id).addEventListener("click", async () => {
+    if (signingOut) return;
+    signingOut = true;
+    byId("mail").inert = true;
+    byId(id).disabled = true;
     try {
-      await state.clerk.signOut({ redirectUrl: location.pathname });
-      location.assign(location.pathname);
+      await state.clerk.signOut({ redirectUrl: signedOutUrl });
+      location.replace(signedOutUrl);
     } catch {
-      location.reload();
+      const error = "Couldn’t sign out. Please try again.";
+      if (byId("mail").hidden) byId("auth-status").textContent = error;
+      else notify(error);
+      signingOut = false;
+      byId("mail").inert = false;
+      byId(id).disabled = false;
     }
   });
 }
+
+function refreshInbox() {
+  if (document.hidden || signingOut || byId("mail").hidden || state.folder !== "inbox" ||
+      byId("refresh").disabled || byId("search").value.trim() || state.messages.length > 40) return;
+  void refresh(false, true);
+}
+
+document.addEventListener("visibilitychange", refreshInbox);
+window.addEventListener("focus", refreshInbox);
+setInterval(refreshInbox, 30_000);
 
 async function start() {
   if (!clerkPublishableKey || !mailApi) throw new Error("Mailbox setup is incomplete.");
@@ -310,7 +346,14 @@ async function start() {
   state.clerk = window.Clerk;
   await state.clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
   let sessionId;
+  const signedOut = new URLSearchParams(location.search).has("signed-out");
+  if (signedOut) {
+    byId("auth-status").textContent = "You’re signed out.";
+    byId("continue-sign-in").hidden = false;
+    return;
+  }
   const syncSession = async () => {
+    if (signingOut) return;
     const current = state.clerk.session?.id ?? null;
     if (current === sessionId) return;
     const wasSignedIn = Boolean(sessionId);
@@ -326,29 +369,32 @@ async function start() {
       editor.close();
     }
     if (!current) {
-      if (wasSignedIn) {
-        location.assign(location.pathname);
-        return;
-      }
-      byId("auth-status").hidden = true;
-      state.clerk.mountSignIn(byId("sign-in"), {
-        routing: "hash", forceRedirectUrl: location.origin + location.pathname,
-      });
+      byId("auth-sign-out").hidden = true;
+      showSignIn();
       return;
     }
-    state.clerk.unmountSignIn(byId("sign-in"));
+    if (signInMounted) {
+      state.clerk.unmountSignIn(byId("sign-in"));
+      signInMounted = false;
+    }
     byId("auth-status").hidden = false;
     byId("auth-status").textContent = "Opening your mailbox…";
     try {
       const { mailbox } = await get("/me");
-      if (current !== sessionId) return;
+      if (current !== sessionId || signingOut) return;
       state.address = mailbox;
+      const user = state.clerk.user;
+      byId("account-name").textContent = user?.fullName || user?.username || mailbox.split("@")[0];
+      const avatar = byId("account-avatar");
+      avatar.hidden = !user?.imageUrl;
+      if (user?.imageUrl) avatar.src = user.imageUrl;
+      else avatar.removeAttribute("src");
       byId("mailbox").textContent = mailbox;
       byId("auth").hidden = true;
       byId("mail").hidden = false;
       await refresh();
     } catch (error) {
-      if (current !== sessionId) return;
+      if (current !== sessionId || signingOut) return;
       byId("auth-status").textContent = error.message;
       byId("auth-sign-out").hidden = false;
     }

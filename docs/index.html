@@ -14,6 +14,7 @@
       <h1>WNBase Mail</h1>
       <p id="auth-status" role="status">Opening your mailbox…</p>
       <div id="sign-in"></div>
+      <button id="continue-sign-in" class="primary" hidden>Sign in</button>
       <button id="auth-sign-out" class="outline" hidden>Sign out</button>
     </div>
   </main>
@@ -26,7 +27,11 @@
         <button class="folder" data-folder="sent">Sent</button>
       </div>
       <div class="account">
-        <span id="mailbox"></span>
+        <img id="account-avatar" class="account-avatar" alt="" width="36" height="36" hidden>
+        <div class="account-details">
+          <strong id="account-name"></strong>
+          <span id="mailbox"></span>
+        </div>
         <button id="sign-out">Sign out</button>
       </div>
     </nav>
