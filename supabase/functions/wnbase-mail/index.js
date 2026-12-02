@@ -69,10 +69,10 @@ async function claimMailbox(userId, mailboxAddress) {
 }
 
 async function provisionMailbox(claims) {
-  if (!Object.hasOwn(claims, "wnbase_mail_username")) {
+  if (!Object.hasOwn(claims, "wnbase_username")) {
     throw new HttpError(503, "Mailbox setup is waiting for your Clerk session to refresh. Try signing in again.");
   }
-  const username = String(claims.wnbase_mail_username ?? "").toLowerCase();
+  const username = String(claims.wnbase_username ?? "").toLowerCase();
   if (/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(username) &&
       /^[a-z0-9_]/.test(username) && username.length <= 64) {
     const mailbox = await claimMailbox(claims.sub, username + "@wnbase.com");

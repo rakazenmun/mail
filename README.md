@@ -22,11 +22,11 @@ The function verifies Clerk JWTs directly for employee requests and verifies Res
 1. Edit [docs/config.mjs](docs/config.mjs). Fill in your Clerk publishable key and `https://YOUR_PROJECT_REF.supabase.co/functions/v1/wnbase-mail`. These values are public.
 2. In GitHub **Settings → Pages**, select **Deploy from a branch**, then **main → /docs**. Use `mail.wnbase.com` as the custom domain. This repo includes the matching CNAME file.
 3. At your DNS provider, set a DNS-only CNAME for `mail` to `rakazenmun.github.io`. When GitHub verifies the domain, turn on **Enforce HTTPS**.
-4. In the production Clerk dashboard, open **Sessions → Customize session token**. Add this claim to the existing JSON and save.
+4. In the production Clerk dashboard, open **Sessions → Customize session token**. Confirm the existing WNBase username claim is present. If setting up a new Clerk instance, add this claim to the existing JSON and save.
 
 ```json
 {
-  "wnbase_mail_username": "{{user.username}}"
+  "wnbase_username": "{{user.username}}"
 }
 ```
 
