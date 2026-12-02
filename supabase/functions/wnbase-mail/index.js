@@ -56,7 +56,37 @@ async function resend(path, body, key) {
   return await response.json();
 }
 
-async function mailboxFor(request) {
+async function findMailbox(userId) {
+  const [mailbox] = await sql`select address, enabled from wnbase_mail.mailboxes
+    where clerk_user_id = ${userId}`;
+  return mailbox;
+}
+
+async function claimMailbox(userId, mailboxAddress) {
+  const [created] = await sql`insert into wnbase_mail.mailboxes (clerk_user_id, address)
+    values (${userId}, ${mailboxAddress}) on conflict do nothing returning address, enabled`;
+  return created ?? await findMailbox(userId);
+}
+
+async function provisionMailbox(claims) {
+  if (!Object.hasOwn(claims, "wnbase_mail_username")) {
+    throw new HttpError(503, "Mailbox setup is waiting for your Clerk session to refresh. Try signing in again.");
+  }
+  const username = String(claims.wnbase_mail_username ?? "").toLowerCase();
+  if (/^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(username) &&
+      /^[a-z0-9_]/.test(username) && username.length <= 64) {
+    const mailbox = await claimMailbox(claims.sub, username + "@wnbase.com");
+    if (mailbox) return mailbox;
+  }
+
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(claims.sub));
+  const suffix = Buffer.from(hash).toString("hex").slice(0, 24);
+  const mailbox = await claimMailbox(claims.sub, "member+" + suffix + "@wnbase.com");
+  if (!mailbox) throw new HttpError(409, "Could not assign a mailbox address.");
+  return mailbox;
+}
+
+async function mailboxFor(request, provision) {
   const token = request.headers.get("Authorization")?.match(/^Bearer (\S+)$/)?.[1];
   let claims;
   try {
@@ -68,9 +98,9 @@ async function mailboxFor(request) {
   } catch {
     throw new HttpError(401, "Please sign in again.");
   }
-  const [mailbox] = await sql`select address from wnbase_mail.mailboxes
-    where clerk_user_id = ${claims.sub} and enabled`;
-  if (!mailbox) throw new HttpError(403, "Your account has no active mailbox.");
+  const existing = await findMailbox(claims.sub);
+  const mailbox = existing ?? (provision ? await provisionMailbox(claims) : null);
+  if (!mailbox?.enabled) throw new HttpError(403, "Your account has no active mailbox.");
   return mailbox.address;
 }
 
@@ -285,8 +315,9 @@ Deno.serve(async (request) => {
     if (path === "/webhook" && method === "POST") return await receive(request);
     if (request.headers.get("Origin") !== origin) throw new HttpError(403, "Origin denied.");
     if (method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-    const mailbox = await mailboxFor(request);
-    if (path === "/me" && method === "GET") return json({ mailbox });
+    const openingMailbox = path === "/me" && method === "GET";
+    const mailbox = await mailboxFor(request, openingMailbox);
+    if (openingMailbox) return json({ mailbox });
     if (path === "/messages" && method === "GET") return json(await listMessages(mailbox, searchParams));
     if (path === "/send" && method === "POST") return json(await sendMessage(mailbox, await request.json()));
     const parts = path.split("/");

@@ -1,6 +1,6 @@
 # WNBase Mail
 
-A static GitHub Pages mailbox for employees at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, search, Compose, Reply, private incoming attachment downloads, and optional per-mailbox forwarding to Gmail.
+A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, search, Compose, Reply, private incoming attachment downloads, and optional per-mailbox forwarding to Gmail.
 
 ## 1. Set up your existing Supabase project
 
@@ -22,12 +22,19 @@ The function verifies Clerk JWTs directly for employee requests and verifies Res
 1. Edit [docs/config.mjs](docs/config.mjs). Fill in your Clerk publishable key and `https://YOUR_PROJECT_REF.supabase.co/functions/v1/wnbase-mail`. These values are public.
 2. In GitHub **Settings → Pages**, select **Deploy from a branch**, then **main → /docs**. Use `mail.wnbase.com` as the custom domain. This repo includes the matching CNAME file.
 3. At your DNS provider, set a DNS-only CNAME for `mail` to `rakazenmun.github.io`. When GitHub verifies the domain, turn on **Enforce HTTPS**.
-4. In the Supabase SQL Editor, add each approved employee. Copy their user ID from Clerk **Users**, and set the address from their current Clerk username. Use lowercase for the mailbox address. Set `forward_to` to `null` to disable forwarding.
+4. In the production Clerk dashboard, open **Sessions → Customize session token**. Add this claim to the existing JSON and save.
+
+```json
+{
+  "wnbase_mail_username": "{{user.username}}"
+}
+```
+
+Every Clerk account gets a mailbox the first time it opens WNBase Mail. The function reads the username from the signed Clerk token and uses its lowercase form. If the username is missing or the address is already taken, the function assigns a stable `member+…@wnbase.com` address. Addresses stay assigned when a Clerk username changes. If a session was already open when you saved the claim, wait for Clerk to refresh its token or sign in again. The existing database migration is sufficient.
+
+Use the Supabase SQL Editor to set forwarding or disable a mailbox.
 
 ```sql
-insert into wnbase_mail.mailboxes (clerk_user_id, address, forward_to)
-values ('user_REPLACE_ME', 'username@wnbase.com', null);
-
 update wnbase_mail.mailboxes
 set forward_to = 'employee@gmail.com'
 where address = 'username@wnbase.com';
@@ -37,7 +44,7 @@ set enabled = false
 where address = 'username@wnbase.com';
 ```
 
-Use the final statement only to disable that employee. Forwarding copies new mail to Gmail from the employee’s WNBase address. A Gmail reply goes to the original sender using Gmail; reply in the portal to send from WNBase.
+Disabled mailboxes stay disabled when the user signs in again. Forwarding copies new mail to Gmail from the employee’s WNBase address. A Gmail reply goes to the original sender using Gmail; reply in the portal to send from WNBase.
 
 ## 3. Configure Resend and DNS
 
