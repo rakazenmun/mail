@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { randomInt, randomUUID } from "node:crypto";
 import postgres from "npm:postgres@3.4.7";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@6.1.3";
 import { Webhook } from "npm:standardwebhooks@1.0.0";
@@ -107,7 +108,7 @@ async function mailboxFor(request, provision) {
 async function readMessage(mailbox, id) {
   if (!uuid.test(id ?? "")) throw new HttpError(404, "Message unavailable.");
   const [message] = await sql`select id, folder, from_address, recipients, subject, body, reply_to,
-    message_id, refs, attachments, created_at, read_at from wnbase_mail.messages
+    message_id, refs, attachments, created_at, read_at, trashed_at from wnbase_mail.messages
     where id = ${id} and mailbox = ${mailbox}`;
   if (!message) throw new HttpError(404, "Message unavailable.");
   return message;
@@ -137,8 +138,21 @@ async function attachmentDownload(mailbox, id, attachmentId) {
   } });
 }
 
+async function moveMessage(mailbox, id, trash) {
+  if (!uuid.test(id ?? "")) throw new HttpError(404, "Message unavailable.");
+  const [message] = await sql`update wnbase_mail.messages
+    set trashed_at = case when ${trash} then coalesce(trashed_at, now()) else null end
+    where id = ${id} and mailbox = ${mailbox}
+    returning folder, trashed_at`;
+  if (!message) throw new HttpError(404, "Message unavailable.");
+  return message;
+}
+
 async function listMessages(mailbox, params) {
-  const folder = params.get("folder") === "sent" ? "sent" : "inbox";
+  const requested = params.get("folder");
+  const folder = requested === "sent" || requested === "trash" ? requested : "inbox";
+  const folderFilter = folder === "trash" ? sql`trashed_at is not null`
+    : sql`folder = ${folder} and trashed_at is null`;
   const term = (params.get("q") ?? "").slice(0, 160).trim();
   const cursor = params.get("before");
   if (cursor && !uuid.test(cursor)) throw new HttpError(400, "Invalid page cursor.");
@@ -147,21 +161,21 @@ async function listMessages(mailbox, params) {
     or strpos(lower(body), lower(${term})) > 0)` : sql``;
   const page = cursor ? sql`and (created_at, id) < (
     select created_at, id from wnbase_mail.messages
-    where id = ${cursor} and mailbox = ${mailbox} and folder = ${folder})` : sql``;
-  const rows = await sql`select id, from_address, recipients, subject, left(body, 180) as preview,
-    read_at, created_at from wnbase_mail.messages where mailbox = ${mailbox} and folder = ${folder}
+    where id = ${cursor} and mailbox = ${mailbox})` : sql``;
+  const rows = await sql`select id, folder, from_address, recipients, subject, left(body, 180) as preview,
+    read_at, created_at from wnbase_mail.messages where mailbox = ${mailbox} and ${folderFilter}
     ${search} ${page} order by created_at desc, id desc limit 41`;
   const messages = rows.slice(0, 40);
-  return { messages, next: rows.length > 40 ? messages.at(-1).id : null };
+  return { folder, messages, next: rows.length > 40 ? messages.at(-1).id : null };
 }
 
 async function sendMessage(mailbox, input) {
-  const { id, replyId } = input;
+  const { id, replyId, forwardId } = input;
   const subject = String(input.subject ?? "").trim();
   const body = String(input.body ?? "");
   const to = Array.isArray(input.to) ? [...new Set(input.to.map(bareAddress))] : [];
   if (!uuid.test(id ?? "") || !to.length || to.length > 10 || to.includes(null) ||
-      !subject || subject.length > 260 || /[\r\n]/.test(subject) || !body.trim() || body.length > 100_000) {
+      (replyId && forwardId) || !subject || subject.length > 260 || /[\r\n]/.test(subject) || !body.trim() || body.length > 100_000) {
     throw new HttpError(400, "Enter a valid recipient, subject, and message.");
   }
   const [existing] = await sql`select id from wnbase_mail.messages where
@@ -179,12 +193,16 @@ async function sendMessage(mailbox, input) {
       ])].join(" ");
     }
   }
+  const source = forwardId ? await readMessage(mailbox, forwardId) : null;
+  const files = await forwardAttachments(source?.attachments ?? []);
   await resend("/emails", {
     from: mailbox, reply_to: mailbox, to, subject, text: body, headers,
+    ...(files.length ? { attachments: files } : {}),
   }, "send/" + mailbox + "/" + id);
   const [sent] = await sql`insert into wnbase_mail.messages
-    (mailbox, folder, delivery_key, from_address, recipients, subject, body, read_at)
-    values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body}, now())
+    (mailbox, folder, delivery_key, from_address, recipients, subject, body, attachments, read_at)
+    values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body},
+      ${sql.json(source?.attachments ?? [])}, now())
     on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
     returning id`;
   return sent;
@@ -228,6 +246,69 @@ async function forwardAttachments(attachments) {
     });
   }
   return files;
+}
+
+async function forwardingSettings(mailbox) {
+  const [settings] = await sql`select m.forward_to, v.destination as pending
+    from wnbase_mail.mailboxes m left join wnbase_mail.forwarding_verifications v
+      on v.mailbox = m.address and v.requested_at > now() - interval '15 minutes' and v.attempts < 5
+    where m.address = ${mailbox}`;
+  return settings;
+}
+
+async function forwardingCodeHash(mailbox, code) {
+  const bytes = new TextEncoder().encode(mailbox + ":" + code);
+  return Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+}
+
+async function requestForwarding(mailbox, input) {
+  const destination = bareAddress(input.address);
+  if (!destination?.endsWith("@gmail.com")) throw new HttpError(400, "Enter a Gmail address.");
+  const code = String(randomInt(10000000, 100000000));
+  const hash = await forwardingCodeHash(mailbox, code);
+  const [challenge] = await sql`insert into wnbase_mail.forwarding_verifications (mailbox, destination, code_hash)
+    values (${mailbox}, ${destination}, ${hash})
+    on conflict (mailbox) do update set destination = excluded.destination, code_hash = excluded.code_hash,
+      requested_at = now(), attempts = 0
+      where wnbase_mail.forwarding_verifications.requested_at <= now() - interval '60 seconds'
+    returning mailbox`;
+  if (!challenge) throw new HttpError(429, "Wait one minute before requesting another code.");
+
+  try {
+    await resend("/emails", {
+      from: mailbox, to: [destination], subject: "WNBase Mail forwarding verification",
+      text: "Your WNBase Mail forwarding code is " + code + ". It expires in 15 minutes.",
+    }, "verify-forwarding/" + randomUUID());
+  } catch (error) {
+    await sql`delete from wnbase_mail.forwarding_verifications where mailbox = ${mailbox} and code_hash = ${hash}`;
+    throw error;
+  }
+  return await forwardingSettings(mailbox);
+}
+
+async function verifyForwarding(mailbox, input) {
+  const code = String(input.code ?? "").trim();
+  if (!/^\d{8}$/.test(code)) throw new HttpError(400, "Enter the eight-digit code.");
+  const hash = await forwardingCodeHash(mailbox, code);
+  const verified = await sql.begin(async (tx) => {
+    const [challenge] = await tx`update wnbase_mail.forwarding_verifications set attempts = attempts + 1
+      where mailbox = ${mailbox} and attempts < 5 and requested_at > now() - interval '15 minutes'
+      returning destination, code_hash`;
+    if (challenge?.code_hash !== hash) return false;
+    await tx`update wnbase_mail.mailboxes set forward_to = ${challenge.destination} where address = ${mailbox}`;
+    await tx`delete from wnbase_mail.forwarding_verifications where mailbox = ${mailbox}`;
+    return true;
+  });
+  if (!verified) throw new HttpError(400, "The code is incorrect or expired.");
+  return await forwardingSettings(mailbox);
+}
+
+async function disableForwarding(mailbox) {
+  await sql.begin(async (tx) => {
+    await tx`delete from wnbase_mail.forwarding_verifications where mailbox = ${mailbox}`;
+    await tx`update wnbase_mail.mailboxes set forward_to = null where address = ${mailbox}`;
+  });
+  return await forwardingSettings(mailbox);
 }
 
 async function receive(request) {
@@ -317,12 +398,19 @@ Deno.serve(async (request) => {
     if (method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const openingMailbox = path === "/me" && method === "GET";
     const mailbox = await mailboxFor(request, openingMailbox);
-    if (openingMailbox) return json({ mailbox });
+    if (openingMailbox) return json({ mailbox, features: { mailboxActions: true } });
     if (path === "/messages" && method === "GET") return json(await listMessages(mailbox, searchParams));
     if (path === "/send" && method === "POST") return json(await sendMessage(mailbox, await request.json()));
+    if (path === "/forwarding" && method === "GET") return json(await forwardingSettings(mailbox));
+    if (path === "/forwarding/request" && method === "POST") return json(await requestForwarding(mailbox, await request.json()));
+    if (path === "/forwarding/verify" && method === "POST") return json(await verifyForwarding(mailbox, await request.json()));
+    if (path === "/forwarding/disable" && method === "POST") return json(await disableForwarding(mailbox));
     const parts = path.split("/");
     if (parts[1] === "messages" && parts[2]) {
       if (parts.length === 3 && method === "GET") return json(await readMessage(mailbox, parts[2]));
+      if (parts.length === 4 && method === "POST" && ["trash", "restore"].includes(parts[3])) {
+        return json(await moveMessage(mailbox, parts[2], parts[3] === "trash"));
+      }
       if (parts[3] === "attachments" && parts.length === 5 && method === "GET") {
         return await attachmentDownload(mailbox, parts[2], parts[4]);
       }

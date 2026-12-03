@@ -25,6 +25,7 @@
       <div class="folders">
         <button class="folder" data-folder="inbox" aria-current="page">Inbox</button>
         <button class="folder" data-folder="sent">Sent</button>
+        <button class="folder" data-folder="trash" hidden>Trash</button>
       </div>
       <div class="account">
         <img id="account-avatar" class="account-avatar" alt="" width="36" height="36" hidden>
@@ -32,7 +33,10 @@
           <strong id="account-name"></strong>
           <span id="mailbox"></span>
         </div>
-        <button id="sign-out">Sign out</button>
+        <div class="account-links">
+          <button id="open-settings" hidden>Settings</button>
+          <button id="sign-out">Sign out</button>
+        </div>
       </div>
     </nav>
     <section class="inbox" aria-labelledby="folder-heading">
@@ -60,7 +64,11 @@
         </div>
         <div id="body" class="body"></div>
         <ul id="attachments" class="attachments" aria-label="Attachments"></ul>
-        <button id="reply" class="outline">Reply</button>
+        <div class="message-actions">
+          <button id="reply" class="outline">Reply</button>
+          <button id="forward" class="outline" hidden>Forward</button>
+          <button id="move-message" class="outline" hidden>Move to Trash</button>
+        </div>
       </article>
     </section>
     <output id="notice" class="notice" aria-live="polite" hidden></output>
@@ -79,9 +87,32 @@
       </div>
       <footer class="editor-footer">
         <button id="send" type="submit" class="primary">Send</button>
+        <p id="forward-files" class="muted" hidden></p>
         <p id="send-error" role="status"></p>
       </footer>
     </form>
+  </dialog>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <header class="editor-header">
+      <h2 id="settings-title">Gmail forwarding</h2>
+      <button id="close-settings" type="button" aria-label="Close settings">×</button>
+    </header>
+    <div class="settings-content">
+      <p id="forwarding-current" role="status"></p>
+      <p class="muted">Forward a copy of new incoming mail and keep the original in your inbox.</p>
+      <form id="forwarding-request" hidden>
+        <label for="forwarding-address">Gmail address</label>
+        <input id="forwarding-address" type="email" autocomplete="email" required>
+        <button class="primary">Send verification code</button>
+      </form>
+      <form id="forwarding-verify" hidden>
+        <label for="forwarding-code" id="forwarding-destination">Verification code</label>
+        <input id="forwarding-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" required>
+        <button class="primary">Enable forwarding</button>
+      </form>
+      <button id="disable-forwarding" type="button" class="outline" hidden>Turn off forwarding</button>
+      <p id="forwarding-error" role="status"></p>
+    </div>
   </dialog>
 </body>
 </html>

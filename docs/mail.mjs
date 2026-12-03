@@ -3,9 +3,10 @@ import { clerkPublishableKey, mailApi } from "./config.mjs";
 const byId = (id) => document.getElementById(id);
 const folderButtons = [...document.querySelectorAll("[data-folder]")];
 const editor = byId("editor");
+const settings = byId("settings");
 const state = {
   clerk: null, address: "", folder: "inbox", messages: [], next: null, selected: null,
-  current: null, listVersion: 0, detailVersion: 0, draft: null, sending: false,
+  current: null, mailboxActions: false, listVersion: 0, detailVersion: 0, draft: null, sending: false,
 };
 let searchTimer;
 let noticeTimer;
@@ -84,7 +85,7 @@ function renderList(status) {
       button.dataset.messageId = item.id;
       button.setAttribute("aria-pressed", item.id === state.selected);
       button.classList.toggle("unread", state.folder === "inbox" && !item.read_at);
-      const who = state.folder === "sent" ? "To: " + item.recipients.join(", ") : displayName(item.from_address);
+      const who = (item.folder ?? state.folder) === "sent" ? "To: " + item.recipients.join(", ") : displayName(item.from_address);
       const time = makeNode("time", shortTime(item.created_at));
       time.dateTime = item.created_at;
       button.append(makeNode("span", who, "row-person"), time,
@@ -175,13 +176,17 @@ async function showMessage(id) {
       item.append(button);
       return item;
     }));
-    byId("reply").hidden = message.folder !== "inbox" || !message.reply_to;
+    const trashed = Boolean(message.trashed_at);
+    byId("reply").hidden = trashed || message.folder !== "inbox" || !message.reply_to;
+    byId("forward").hidden = trashed || !state.mailboxActions;
+    byId("move-message").hidden = !state.mailboxActions;
+    byId("move-message").textContent = trashed ? "Restore" : "Move to Trash";
     byId("reading-status").hidden = true;
     byId("message").hidden = false;
     byId("reader").scrollTop = 0;
     if (matchMedia("(max-width: 720px)").matches) byId("back").focus();
 
-    if (message.folder === "inbox" && !message.read_at) {
+    if (!message.trashed_at && message.folder === "inbox" && !message.read_at) {
       await get("/messages/" + id + "/read", { method: "POST" });
       const item = state.messages.find((entry) => entry.id === id);
       if (item) item.read_at = new Date().toISOString();
@@ -213,25 +218,99 @@ async function download(id, attachment, button) {
   }
 }
 
-function compose(reply = null) {
-  const isReply = Boolean(reply);
-  if (!state.draft || state.draft.replyId !== (reply?.id ?? null)) {
-    const subject = reply?.subject ?? "";
+function compose(message = null, mode = "new") {
+  const replyId = mode === "reply" ? message.id : null;
+  const forwardId = mode === "forward" ? message.id : null;
+  if (!state.draft || state.draft.replyId !== replyId || state.draft.forwardId !== forwardId) {
+    let subject = message?.subject ?? "";
+    let body = "";
+    if (replyId && !/^re:/i.test(subject)) subject = "Re: " + subject;
+    if (forwardId) {
+      if (!/^fwd:/i.test(subject)) subject = "Fwd: " + subject;
+      body = "\n\n---------- Forwarded message ----------\n" +
+        "From: " + message.from_address + "\n" +
+        "Date: " + new Date(message.created_at).toLocaleString() + "\n" +
+        "Subject: " + message.subject + "\n" +
+        "To: " + message.recipients.join(", ") + "\n\n" + message.body;
+    }
     state.draft = {
-      replyId: reply?.id ?? null, id: crypto.randomUUID(),
-      to: reply?.reply_to ?? "", subject: isReply && !/^re:/i.test(subject) ? "Re: " + subject : subject,
-      body: "",
+      replyId, forwardId, id: crypto.randomUUID(),
+      to: replyId ? message.reply_to : "", subject: subject.slice(0, 260), body,
     };
   }
-  byId("editor-title").textContent = isReply ? "Reply" : "New message";
+  byId("editor-title").textContent = replyId ? "Reply" : forwardId ? "Forward" : "New message";
   byId("from").textContent = state.address;
   byId("to").value = state.draft.to;
   byId("draft-subject").value = state.draft.subject;
   byId("draft-body").value = state.draft.body;
+  const fileCount = forwardId ? message.attachments.length : 0;
+  byId("forward-files").hidden = !fileCount;
+  byId("forward-files").textContent = fileCount === 1 ? "Includes 1 attachment" : "Includes " + fileCount + " attachments";
   byId("send-error").textContent = "";
   editor.showModal();
-  byId(isReply ? "draft-body" : "to").focus();
+  byId(replyId ? "draft-body" : "to").focus();
 }
+
+async function moveCurrentMessage() {
+  const { id, trashed_at: trashed } = state.current;
+  const action = trashed ? "restore" : "trash";
+  const button = byId("move-message");
+  button.disabled = true;
+  try {
+    const result = await get("/messages/" + id + "/" + action, { method: "POST" });
+    if (state.current?.id === id) closeReader();
+    notify(trashed ? "Restored to " + (result.folder === "sent" ? "Sent." : "Inbox.") : "Moved to Trash.");
+    await refresh();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function showForwarding({ forward_to: destination, pending }) {
+  byId("forwarding-current").textContent = destination ? "Forwarding to " + destination : "Forwarding is off.";
+  byId("forwarding-request").hidden = false;
+  byId("forwarding-verify").hidden = !pending;
+  byId("forwarding-destination").textContent = pending ? "Verification code sent to " + pending : "Verification code";
+  byId("forwarding-address").value = pending || destination || "";
+  byId("forwarding-code").value = "";
+  byId("disable-forwarding").hidden = !destination;
+}
+
+async function updateForwarding(path, input) {
+  const owner = state.address;
+  const controls = [...settings.querySelectorAll("form button, form input, #disable-forwarding")];
+  controls.forEach((control) => { control.disabled = true; });
+  byId("forwarding-error").textContent = "";
+  try {
+    const result = await get("/forwarding" + path, path ? { method: "POST", body: JSON.stringify(input) } : {});
+    if (settings.open && owner === state.address) showForwarding(result);
+  } catch (error) {
+    if (settings.open && owner === state.address) byId("forwarding-error").textContent = error.message;
+  } finally {
+    controls.forEach((control) => { control.disabled = false; });
+  }
+}
+
+byId("open-settings").addEventListener("click", () => {
+  byId("forwarding-current").textContent = "Loading forwarding settings…";
+  byId("forwarding-request").hidden = true;
+  byId("forwarding-verify").hidden = true;
+  byId("disable-forwarding").hidden = true;
+  settings.showModal();
+  void updateForwarding("");
+});
+byId("close-settings").addEventListener("click", () => settings.close());
+byId("forwarding-request").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void updateForwarding("/request", { address: byId("forwarding-address").value });
+});
+byId("forwarding-verify").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void updateForwarding("/verify", { code: byId("forwarding-code").value });
+});
+byId("disable-forwarding").addEventListener("click", () => updateForwarding("/disable", {}));
 
 for (const [element, key] of [["to", "to"], ["draft-subject", "subject"], ["draft-body", "body"]]) {
   byId(element).addEventListener("input", (event) => {
@@ -292,7 +371,9 @@ byId("back").addEventListener("click", () => closeReader(true));
 byId("refresh").addEventListener("click", () => refresh());
 byId("more").addEventListener("click", () => refresh(true));
 byId("compose").addEventListener("click", () => compose());
-byId("reply").addEventListener("click", () => compose(state.current));
+byId("reply").addEventListener("click", () => compose(state.current, "reply"));
+byId("forward").addEventListener("click", () => compose(state.current, "forward"));
+byId("move-message").addEventListener("click", moveCurrentMessage);
 byId("close-editor").addEventListener("click", () => editor.close());
 editor.addEventListener("cancel", (event) => { if (state.sending) event.preventDefault(); });
 function showSignIn() {
@@ -367,6 +448,8 @@ async function start() {
       state.draft = null;
       closeReader();
       editor.close();
+      settings.close();
+      state.address = "";
     }
     if (!current) {
       byId("auth-sign-out").hidden = true;
@@ -380,9 +463,12 @@ async function start() {
     byId("auth-status").hidden = false;
     byId("auth-status").textContent = "Opening your mailbox…";
     try {
-      const { mailbox } = await get("/me");
+      const { mailbox, features } = await get("/me");
       if (current !== sessionId || signingOut) return;
       state.address = mailbox;
+      state.mailboxActions = Boolean(features?.mailboxActions);
+      byId("open-settings").hidden = !state.mailboxActions;
+      document.querySelector('[data-folder="trash"]').hidden = !state.mailboxActions;
       const user = state.clerk.user;
       byId("account-name").textContent = user?.fullName || user?.username || mailbox.split("@")[0];
       const avatar = byId("account-avatar");

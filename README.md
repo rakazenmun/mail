@@ -1,10 +1,10 @@
 # WNBase Mail
 
-A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, search, Compose, Reply, private incoming attachment downloads, and optional per-mailbox forwarding to Gmail.
+A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, Trash, search, Compose, Reply, Forward, private attachment downloads, and verified Gmail auto-forwarding.
 
 ## 1. Set up your existing Supabase project
 
-1. In Supabase **SQL Editor**, run [the mail migration](supabase/migrations/20261201172200_wnbase_mail.sql). It creates the private `wnbase_mail` schema and a private attachment bucket.
+1. In Supabase **SQL Editor**, run [the base migration](supabase/migrations/20261201172200_wnbase_mail.sql), then [the Trash and forwarding migration](supabase/migrations/20261203002000_mail_trash_and_forwarding.sql). For an existing installation where the base migration is applied, run only the second migration before deploying the updated function. The frontend displays the new controls once the API reports them available.
 2. In Clerk, copy your existing production instance’s **Publishable key** and **Frontend API URL**. Use the same Clerk instance your employees already use. Allow sign-in redirects to `https://mail.wnbase.com/` in your Clerk configuration where applicable. The portal uses hash routing for Clerk’s embedded sign-in.
 3. Copy `.env.example` to `.env`. Set `CLERK_ISSUER` to the exact origin that issues your existing Clerk session tokens, with no trailing slash. Keep `MAIL_ORIGIN=https://mail.wnbase.com`. Create a **full-access** Resend API key for sending and reading received messages and put it in `RESEND_API_KEY`. Add the webhook signing secret from step 3. The function uses the Supabase database connection and service role provided by the project. You can optionally set `MAIL_DATABASE_URL` to an SSL-enabled transaction pooler URL.
 4. Deploy from the repository folder with the Supabase CLI. Replace `YOUR_PROJECT_REF` in both commands.
@@ -32,7 +32,9 @@ The function verifies Clerk JWTs directly for employee requests and verifies Res
 
 Every Clerk account gets a mailbox the first time it opens WNBase Mail. The function reads the username from the signed Clerk token and uses its lowercase form. If the username is missing or the address is already taken, the function assigns a stable `member+…@wnbase.com` address. Addresses stay assigned when a Clerk username changes. If a session was already open when you saved the claim, wait for Clerk to refresh its token or sign in again. The existing database migration is sufficient.
 
-Use the Supabase SQL Editor to set forwarding or disable a mailbox.
+Open **Settings** in the mailbox to verify a Gmail destination, replace it, or turn off auto-forwarding. New mail is copied after verification and remains in Inbox. **Forward** on a message opens a compose window with the quoted message and its attachments. **Move to Trash** keeps the message until you restore it to its original folder.
+
+Use the Supabase SQL Editor to manage a mailbox administratively.
 
 ```sql
 update wnbase_mail.mailboxes

@@ -144,3 +144,27 @@ textarea { display: block; resize: vertical; width: 100%; min-height: 160px; pad
   .account-avatar { width: 30px; height: 30px; }
   .account button { grid-column: 3; }
 }
+
+.account-links { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#move-message { margin-left: auto; }
+.editor-footer { flex-wrap: wrap; }
+#forward-files { font-size: .85rem; }
+#settings {
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: inherit;
+}
+#settings::backdrop { background: #08152a66; }
+.settings-content { padding: 16px; display: grid; gap: 12px; }
+.settings-content form { display: grid; gap: 8px; }
+.settings-content input { min-width: 0; width: 100%; border: 1px solid var(--line); padding: 8px; }
+.settings-content button { width: fit-content; }
+#forwarding-error { color: #982b2b; font-size: .88rem; }
+#forwarding-error:empty { display: none; }
+@media (max-width: 720px) {
+  .account-links { grid-column: 3; }
+}
