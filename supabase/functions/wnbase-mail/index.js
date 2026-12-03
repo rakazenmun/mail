@@ -33,7 +33,18 @@ class HttpError extends Error {
 const json = (data, status = 200) => Response.json(data, { status, headers: cors });
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const address = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
-const messageId = /^<[^<>\s\x00-\x1f]+>$/;
+const messageId = /^[^<>@\s\x00-\x1f\x7f]+@[^<>@\s\x00-\x1f\x7f]+$/;
+const normalizeMessageId = (value) => {
+  const id = String(value ?? "").trim().replace(/^<|>$/g, "");
+  return messageId.test(id) ? "<" + id + ">" : null;
+};
+const referenceIds = (value) => {
+  const text = String(value ?? "");
+  const ids = [...text.matchAll(/<([^<>]+)>/g)].map((match) => normalizeMessageId(match[1])).filter(Boolean);
+  return ids.length ? ids : [normalizeMessageId(text)].filter(Boolean);
+};
+const conversationKey = () => sql`coalesce(substring(refs from '<[^<>[:space:]]+>'),
+  '<' || nullif(trim(both '<>' from btrim(message_id)), '') || '>', id::text)`;
 const bareAddress = (value) => {
   const clean = String(value ?? "").trim();
   const candidate = (clean.match(/<([^<>]+)>$/)?.[1] ?? clean).trim().toLowerCase();
@@ -42,13 +53,13 @@ const bareAddress = (value) => {
 const getHeader = (headers, name) =>
   Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
 
-async function resend(path, body, key) {
+async function resend(path, body, key, timeout = 15_000) {
   const headers = { Authorization: "Bearer " + env("RESEND_API_KEY") };
   if (body) headers["Content-Type"] = "application/json";
   if (key) headers["Idempotency-Key"] = key;
   const response = await fetch("https://api.resend.com" + path, {
     method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(timeout),
   });
   if (!response.ok) {
     console.error("Resend request failed", response.status);
@@ -107,11 +118,29 @@ async function mailboxFor(request, provision) {
 
 async function readMessage(mailbox, id) {
   if (!uuid.test(id ?? "")) throw new HttpError(404, "Message unavailable.");
-  const [message] = await sql`select id, folder, from_address, recipients, subject, body, reply_to,
+  const [message] = await sql`select id, folder, delivery_key, from_address, recipients, subject, body, reply_to,
     message_id, refs, attachments, created_at, read_at, trashed_at from wnbase_mail.messages
     where id = ${id} and mailbox = ${mailbox}`;
   if (!message) throw new HttpError(404, "Message unavailable.");
   return message;
+}
+
+async function messageWithConversation(mailbox, id) {
+  const { delivery_key, ...message } = await readMessage(mailbox, id);
+  const thread = message.trashed_at ? [] : await sql`select id, folder, from_address, recipients,
+    subject, created_at, read_at from wnbase_mail.messages
+    where mailbox = ${mailbox} and trashed_at is null and ${conversationKey()} = (
+      select ${conversationKey()} from wnbase_mail.messages where id = ${id} and mailbox = ${mailbox}
+    )
+    order by created_at desc, id desc limit 100`;
+  return { ...message, thread };
+}
+
+async function markConversationRead(mailbox, id) {
+  await sql`update wnbase_mail.messages set read_at = now()
+    where mailbox = ${mailbox} and folder = 'inbox' and trashed_at is null and read_at is null
+      and ${conversationKey()} = (select ${conversationKey()} from wnbase_mail.messages
+        where id = ${id} and mailbox = ${mailbox} and trashed_at is null)`;
 }
 
 function attachmentObject(key) {
@@ -162,9 +191,16 @@ async function listMessages(mailbox, params) {
   const page = cursor ? sql`and (created_at, id) < (
     select created_at, id from wnbase_mail.messages
     where id = ${cursor} and mailbox = ${mailbox})` : sql``;
-  const rows = await sql`select id, folder, from_address, recipients, subject, left(body, 180) as preview,
-    read_at, created_at from wnbase_mail.messages where mailbox = ${mailbox} and ${folderFilter}
-    ${search} ${page} order by created_at desc, id desc limit 41`;
+  const grouping = folder === "trash" ? sql`id` : conversationKey();
+  const rows = await sql`with ranked as (
+    select id, folder, from_address, recipients, subject, left(body, 180) as preview, read_at, created_at,
+      row_number() over (partition by ${grouping} order by created_at desc, id desc) as position,
+      count(*) over (partition by ${grouping})::int as thread_count,
+      bool_and(read_at is not null) over (partition by ${grouping}) as all_read
+    from wnbase_mail.messages where mailbox = ${mailbox} and ${folderFilter} ${search}
+  )
+  select id, folder, from_address, recipients, subject, preview, read_at, created_at, thread_count, all_read
+  from ranked where position = 1 ${page} order by created_at desc, id desc limit 41`;
   const messages = rows.slice(0, 40);
   return { folder, messages, next: rows.length > 40 ? messages.at(-1).id : null };
 }
@@ -185,24 +221,40 @@ async function sendMessage(mailbox, input) {
   const headers = {};
   if (replyId) {
     const original = await readMessage(mailbox, replyId);
-    if (original.folder === "inbox" && messageId.test(original.message_id ?? "")) {
-      headers["In-Reply-To"] = original.message_id;
+    let parentId = normalizeMessageId(original.message_id);
+    if (!parentId && original.folder === "inbox" && uuid.test(original.delivery_key)) {
+      const received = await resend("/emails/receiving/" + original.delivery_key);
+      parentId = normalizeMessageId(received.message_id) ?? normalizeMessageId(getHeader(received.headers, "message-id"));
+      if (parentId) await sql`update wnbase_mail.messages set message_id = ${parentId}
+        where id = ${replyId} and mailbox = ${mailbox}`;
+    }
+    if (parentId) {
+      const ancestors = referenceIds(original.refs).filter((id) => id !== parentId);
+      headers["In-Reply-To"] = parentId;
       headers.References = [...new Set([
-        ...(original.refs ?? "").split(/\s+/).filter((part) => messageId.test(part)).slice(-15),
-        original.message_id,
+        ...ancestors.slice(0, 1), ...ancestors.slice(-14), parentId,
       ])].join(" ");
     }
   }
   const source = forwardId ? await readMessage(mailbox, forwardId) : null;
   const files = await forwardAttachments(source?.attachments ?? []);
-  await resend("/emails", {
+  const delivery = await resend("/emails", {
     from: mailbox, reply_to: mailbox, to, subject, text: body, headers,
     ...(files.length ? { attachments: files } : {}),
   }, "send/" + mailbox + "/" + id);
+  let sentMessageId = normalizeMessageId(delivery.message_id);
+  if (!sentMessageId && uuid.test(delivery.id ?? "")) {
+    try {
+      const sentEmail = await resend("/emails/" + delivery.id, undefined, undefined, 2500);
+      sentMessageId = normalizeMessageId(sentEmail.message_id);
+    } catch {
+      // The provider has already accepted the message.
+    }
+  }
   const [sent] = await sql`insert into wnbase_mail.messages
-    (mailbox, folder, delivery_key, from_address, recipients, subject, body, attachments, read_at)
+    (mailbox, folder, delivery_key, from_address, recipients, subject, body, attachments, message_id, refs, read_at)
     values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body},
-      ${sql.json(source?.attachments ?? [])}, now())
+      ${sql.json(source?.attachments ?? [])}, ${sentMessageId}, ${headers.References ?? null}, now())
     on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
     returning id`;
   return sent;
@@ -349,6 +401,9 @@ async function receive(request) {
   const subject = email.subject || "(No subject)";
   const sender = getHeader(email.headers, "from") || email.from;
   const replyTo = bareAddress(email.reply_to?.[0]) ?? bareAddress(email.from);
+  const receivedId = normalizeMessageId(email.message_id) ?? normalizeMessageId(getHeader(email.headers, "message-id"));
+  const refs = referenceIds(getHeader(email.headers, "references"));
+  if (!refs.length) refs.push(...referenceIds(getHeader(email.headers, "in-reply-to")));
   const [cached] = await sql`select attachments from wnbase_mail.messages
     where folder = 'inbox' and delivery_key = ${emailId} limit 1`;
   const attachments = cached?.attachments ?? await storeAttachments(
@@ -358,12 +413,18 @@ async function receive(request) {
   let forwardFailed = false;
 
   for (const mailbox of mailboxes) {
+    let chain = refs;
+    if (refs.length) {
+      const [parent] = await sql`select refs from wnbase_mail.messages
+        where mailbox = ${mailbox.address} and message_id = ${refs[0]} and refs is not null limit 1`;
+      if (parent) chain = [...new Set([...referenceIds(parent.refs), ...refs])];
+    }
     const [entry] = await sql`insert into wnbase_mail.messages
       (mailbox, folder, delivery_key, from_address, recipients, subject, body, reply_to,
        message_id, refs, attachments, forward_to)
       values (${mailbox.address}, 'inbox', ${emailId}, ${sender}, ${email.to ?? []},
-        ${subject}, ${body}, ${replyTo}, ${email.message_id ?? null},
-        ${getHeader(email.headers, "references") ?? null}, ${sql.json(attachments)}, ${mailbox.forward_to})
+        ${subject}, ${body}, ${replyTo}, ${receivedId},
+        ${chain.join(" ") || null}, ${sql.json(attachments)}, ${mailbox.forward_to})
       on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
       returning id, forward_to, forwarded_at`;
     if (!entry.forward_to || entry.forwarded_at || entry.forward_to !== mailbox.forward_to) continue;
@@ -407,7 +468,7 @@ Deno.serve(async (request) => {
     if (path === "/forwarding/disable" && method === "POST") return json(await disableForwarding(mailbox));
     const parts = path.split("/");
     if (parts[1] === "messages" && parts[2]) {
-      if (parts.length === 3 && method === "GET") return json(await readMessage(mailbox, parts[2]));
+      if (parts.length === 3 && method === "GET") return json(await messageWithConversation(mailbox, parts[2]));
       if (parts.length === 4 && method === "POST" && ["trash", "restore"].includes(parts[3])) {
         return json(await moveMessage(mailbox, parts[2], parts[3] === "trash"));
       }
@@ -415,8 +476,7 @@ Deno.serve(async (request) => {
         return await attachmentDownload(mailbox, parts[2], parts[4]);
       }
       if (parts[3] === "read" && parts.length === 4 && method === "POST" && uuid.test(parts[2])) {
-        await sql`update wnbase_mail.messages set read_at = coalesce(read_at, now())
-          where id = ${parts[2]} and mailbox = ${mailbox} and folder = 'inbox'`;
+        await markConversationRead(mailbox, parts[2]);
         return json({ ok: true });
       }
     }

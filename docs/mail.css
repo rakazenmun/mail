@@ -168,3 +168,25 @@ textarea { display: block; resize: vertical; width: 100%; min-height: 160px; pad
 @media (max-width: 720px) {
   .account-links { grid-column: 3; }
 }
+
+.thread-count {
+  margin-right: 7px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.conversation { margin-top: 12px; color: var(--muted); font-size: .88rem; }
+.conversation summary { cursor: pointer; }
+#conversation-messages { display: grid; gap: 1px; margin-top: 5px; }
+.conversation-message {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  text-align: left;
+  color: inherit;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.conversation-message:hover, .conversation-message[aria-current="true"] { background: var(--selection); }
+.conversation-message time { flex-shrink: 0; color: var(--muted); }

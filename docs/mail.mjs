@@ -84,10 +84,11 @@ function renderList(status) {
       button.type = "button";
       button.dataset.messageId = item.id;
       button.setAttribute("aria-pressed", item.id === state.selected);
-      button.classList.toggle("unread", state.folder === "inbox" && !item.read_at);
+      button.classList.toggle("unread", state.folder === "inbox" && !(item.all_read ?? item.read_at));
       const who = (item.folder ?? state.folder) === "sent" ? "To: " + item.recipients.join(", ") : displayName(item.from_address);
       const time = makeNode("time", shortTime(item.created_at));
       time.dateTime = item.created_at;
+      if (item.thread_count > 1) time.prepend(makeNode("span", item.thread_count, "thread-count"));
       button.append(makeNode("span", who, "row-person"), time,
         makeNode("span", item.subject, "row-subject"), makeNode("span", item.preview, "preview"));
       return button;
@@ -142,9 +143,25 @@ function closeReader(restoreFocus = false) {
   if (restoreFocus && previous) document.querySelector('[data-message-id="' + CSS.escape(previous) + '"]')?.focus();
 }
 
-async function showMessage(id) {
+function showConversation(message, rowId) {
+  const thread = message.thread ?? [];
+  const details = byId("conversation");
+  details.hidden = thread.length < 2;
+  byId("conversation-title").textContent = "Conversation · " + thread.length + " messages";
+  byId("conversation-messages").replaceChildren(...thread.map((item) => {
+    const who = item.folder === "sent" ? "You → " + item.recipients.join(", ") : displayName(item.from_address);
+    const button = makeNode("button", "", "conversation-message");
+    button.type = "button";
+    button.setAttribute("aria-current", item.id === message.id ? "true" : "false");
+    button.append(makeNode("span", who), makeNode("time", shortTime(item.created_at)));
+    if (item.id !== message.id) button.addEventListener("click", () => showMessage(item.id, rowId));
+    return button;
+  }));
+}
+
+async function showMessage(id, rowId = id) {
   const version = ++state.detailVersion;
-  state.selected = id;
+  state.selected = rowId;
   state.current = null;
   selectRow();
   byId("mail").classList.add("reading");
@@ -156,6 +173,7 @@ async function showMessage(id) {
     if (version !== state.detailVersion) return;
     state.current = message;
     byId("subject").textContent = message.subject;
+    showConversation(message, rowId);
     const sender = byId("sender");
     const name = displayName(message.from_address);
     sender.replaceChildren(makeNode("strong", name));
@@ -186,11 +204,16 @@ async function showMessage(id) {
     byId("reader").scrollTop = 0;
     if (matchMedia("(max-width: 720px)").matches) byId("back").focus();
 
-    if (!message.trashed_at && message.folder === "inbox" && !message.read_at) {
+    const unread = (message.folder === "inbox" && !message.read_at)
+      || message.thread?.some((item) => item.folder === "inbox" && !item.read_at);
+    if (!message.trashed_at && unread) {
       await get("/messages/" + id + "/read", { method: "POST" });
-      const item = state.messages.find((entry) => entry.id === id);
-      if (item) item.read_at = new Date().toISOString();
-      document.querySelector('[data-message-id="' + CSS.escape(id) + '"]')?.classList.remove("unread");
+      const item = state.messages.find((entry) => entry.id === rowId);
+      if (item) {
+        item.read_at = new Date().toISOString();
+        item.all_read = true;
+      }
+      document.querySelector('[data-message-id="' + CSS.escape(rowId) + '"]')?.classList.remove("unread");
     }
   } catch (error) {
     if (version !== state.detailVersion) return;
@@ -329,12 +352,16 @@ byId("write").addEventListener("submit", async (event) => {
   byId("send").textContent = "Sending…";
   try {
     const draft = state.draft;
-    await get("/send", { method: "POST", body: JSON.stringify({
+    const sent = await get("/send", { method: "POST", body: JSON.stringify({
       ...draft, to: draft.to.split(/[,;]/).map((entry) => entry.trim()).filter(Boolean),
     }) });
     state.draft = null;
     editor.close();
     notify("Message sent.");
+    if (draft.replyId === state.current?.id) {
+      byId("conversation").open = true;
+      await showMessage(sent.id, state.selected);
+    }
     if (state.folder === "sent") await refresh();
   } catch (error) {
     byId("send-error").textContent = error.message;
