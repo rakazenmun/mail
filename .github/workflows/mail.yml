@@ -1,0 +1,115 @@
+name: WNBase Mail CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check mail source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      deploy: ${{ steps.changes.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Check JavaScript syntax
+        run: |
+          node --check docs/config.mjs
+          node --check docs/mail.mjs
+          node --check supabase/functions/wnbase-mail/index.js
+      - name: Check function configuration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          root = Path("supabase")
+          config = tomllib.loads((root / "config.toml").read_text())
+          function = config["functions"]["wnbase-mail"]
+          assert function["verify_jwt"] is False, "WNBase Mail authenticates Clerk and Resend requests inside the function"
+          assert (root / function["entrypoint"]).is_file(), "Missing WNBase Mail entry point"
+          PY
+      - name: Detect function changes
+        id: changes
+        if: github.ref == 'refs/heads/main'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]] ||
+             ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null ||
+             ! git diff --quiet "$BEFORE_SHA" HEAD -- \
+               supabase/config.toml supabase/functions/wnbase-mail .github/workflows/mail.yml; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    name: Deploy production mail function
+    needs: check
+    if: github.ref == 'refs/heads/main' && needs.check.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: wnbase-mail-production
+      cancel-in-progress: false
+    env:
+      PROJECT_REF: dzspmegnzxravpcqidze
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for a newer function revision
+        id: revision
+        run: |
+          git fetch --no-tags origin main
+          if git diff --quiet HEAD FETCH_HEAD -- supabase/config.toml supabase/functions/wnbase-mail; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "A newer function revision is already on main. Skipping this revision."
+          fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.revision.outputs.current == 'true'
+        with:
+          node-version: '22'
+      - name: Deploy with Supabase CLI
+        if: steps.revision.outputs.current == 'true'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
+            echo "::error::Add SUPABASE_ACCESS_TOKEN in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          npx --yes supabase@3.5.0 functions deploy wnbase-mail --remote="$PROJECT_REF" --no-verify-jwt --use-api --yes
+      - name: Check production authentication responses
+        if: steps.revision.outputs.current == 'true'
+        run: |
+          endpoint="https://${PROJECT_REF}.supabase.co/functions/v1/wnbase-mail"
+          for attempt in {1..5}; do
+            mailbox_status=$(curl -sS --max-time 10 -o /tmp/wnbase-mailbox.json -w '%{http_code}' \
+              -H 'Origin: https://mail.wnbase.com' "$endpoint/me") || mailbox_status=000
+            webhook_status=$(curl -sS --max-time 10 -o /tmp/wnbase-webhook.json -w '%{http_code}' \
+              -H 'Content-Type: application/json' --data '{}' "$endpoint/webhook") || webhook_status=000
+            if [[ "$mailbox_status" == 401 && "$webhook_status" == 401 ]] &&
+               jq -e '.error == "Please sign in again."' /tmp/wnbase-mailbox.json >/dev/null &&
+               jq -e '.error == "Invalid webhook signature."' /tmp/wnbase-webhook.json >/dev/null; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 5 ]]; then sleep 5; fi
+          done
+          echo "::error::The production function did not return the expected Clerk and webhook authentication errors."
+          exit 1

@@ -2,6 +2,14 @@
 
 A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, Trash, search, Compose, Reply, Forward, private attachment downloads, and verified Gmail auto-forwarding.
 
+## CI/CD
+
+GitHub Pages deploys the static site from `main:/docs`. The [mail workflow](.github/workflows/mail.yml) checks pull requests and pushes to `main`. After checks pass, it deploys `wnbase-mail` on changes to the function, its configuration, or the workflow. It then checks that the production function rejects unauthenticated Clerk and Resend requests.
+
+Enable the deploy job once by adding a scoped Supabase personal access token as the `SUPABASE_ACCESS_TOKEN` repository Actions secret. Use [Supabase Access Tokens](https://supabase.com/dashboard/account/tokens) to create a token for the `cfrace` project only, with Edge Functions read and write access and Projects read access. Use [GitHub Actions Secrets](https://github.com/rakazenmun/mail/settings/secrets/actions) to save it. Run **WNBase Mail CI/CD → Run workflow** on `main` after adding the secret. Supabase application secrets stay in the Supabase project.
+
+Apply production SQL migrations separately before deploying changes that depend on them. The function deploy does not run migrations against the shared Supabase database.
+
 ## 1. Set up your existing Supabase project
 
 1. In Supabase **SQL Editor**, run [the base migration](supabase/migrations/20261201172200_wnbase_mail.sql), then [the Trash and forwarding migration](supabase/migrations/20261203002000_mail_trash_and_forwarding.sql). For an existing installation where the base migration is applied, run only the second migration before deploying the updated function. The frontend displays the new controls once the API reports them available.
