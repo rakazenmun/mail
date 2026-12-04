@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <title>WNBase Mail</title>
-  <link rel="stylesheet" href="./mail.css">
-  <script type="module" src="./mail.mjs"></script>
+  <link rel="stylesheet" href="./mail.css?v=conversation-reader">
+  <script type="module" src="./mail.mjs?v=conversation-reader"></script>
 </head>
 <body>
   <main id="auth" class="auth">
@@ -55,24 +55,7 @@
       <p id="reading-status" class="muted">Select a message to read it.</p>
       <article id="message" hidden>
         <h2 id="subject"></h2>
-        <details id="conversation" class="conversation" hidden>
-          <summary id="conversation-title"></summary>
-          <div id="conversation-messages"></div>
-        </details>
-        <div class="message-header">
-          <div class="message-addresses">
-            <div id="sender"></div>
-            <div id="recipients" class="muted"></div>
-          </div>
-          <time id="time" class="muted"></time>
-        </div>
-        <div id="body" class="body"></div>
-        <ul id="attachments" class="attachments" aria-label="Attachments"></ul>
-        <div class="message-actions">
-          <button id="reply" class="outline">Reply</button>
-          <button id="forward" class="outline" hidden>Forward</button>
-          <button id="move-message" class="outline" hidden>Move to Trash</button>
-        </div>
+        <div id="conversation-messages" aria-label="Conversation messages"></div>
       </article>
     </section>
     <output id="notice" class="notice" aria-live="polite" hidden></output>

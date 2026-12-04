@@ -143,23 +143,51 @@ function closeReader(restoreFocus = false) {
   if (restoreFocus && previous) document.querySelector('[data-message-id="' + CSS.escape(previous) + '"]')?.focus();
 }
 
-function showConversation(message, rowId) {
-  const thread = message.thread ?? [];
-  const details = byId("conversation");
-  details.hidden = thread.length < 2;
-  byId("conversation-title").textContent = "Conversation · " + thread.length + " messages";
-  byId("conversation-messages").replaceChildren(...thread.map((item) => {
-    const who = item.folder === "sent" ? "You → " + item.recipients.join(", ") : displayName(item.from_address);
-    const button = makeNode("button", "", "conversation-message");
-    button.type = "button";
-    button.setAttribute("aria-current", item.id === message.id ? "true" : "false");
-    button.append(makeNode("span", who), makeNode("time", shortTime(item.created_at)));
-    if (item.id !== message.id) button.addEventListener("click", () => showMessage(item.id, rowId));
-    return button;
+function showConversation(message) {
+  const entries = (message.thread ?? []).filter((item) => item.id !== message.id && typeof item.body === "string");
+  entries.push(message);
+  entries.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  byId("conversation-messages").replaceChildren(...entries.map((item) => {
+    const card = makeNode("section", "", "conversation-card");
+    const header = makeNode("div", "", "message-header");
+    const address = makeNode("div", "", "message-addresses");
+    const sender = item.folder === "sent" ? "You" : displayName(item.from_address);
+    address.append(makeNode("strong", sender),
+      makeNode("div", "To: " + (item.recipients.join(", ") || state.address), "muted"));
+    const time = makeNode("time", new Date(item.created_at).toLocaleString(undefined, {
+      dateStyle: "medium", timeStyle: "short",
+    }), "muted");
+    time.dateTime = item.created_at;
+    header.append(address, time);
+    card.append(header, makeNode("div", item.body, "body"));
+    const files = makeNode("ul", "", "attachments");
+    for (const attachment of item.attachments) {
+      const entry = makeNode("li", "");
+      const button = makeNode("button", attachment.name, "outline");
+      button.addEventListener("click", () => download(item.id, attachment, button));
+      entry.append(button);
+      files.append(entry);
+    }
+    if (files.childElementCount) card.append(files);
+    const actions = makeNode("div", "", "message-actions");
+    const action = (label, handler) => {
+      const button = makeNode("button", label, "outline");
+      button.addEventListener("click", () => handler(button));
+      actions.append(button);
+    };
+    if (!item.trashed_at && item.folder === "inbox" && item.reply_to) {
+      action("Reply", () => compose(item, "reply"));
+    }
+    if (state.mailboxActions) {
+      if (!item.trashed_at) action("Forward", () => compose(item, "forward"));
+      action(item.trashed_at ? "Restore" : "Move to Trash", (button) => moveMessage(item, button));
+    }
+    card.append(actions);
+    return card;
   }));
 }
 
-async function showMessage(id, rowId = id) {
+async function showMessage(id, rowId = id, showLatest = false) {
   const version = ++state.detailVersion;
   state.selected = rowId;
   state.current = null;
@@ -173,35 +201,11 @@ async function showMessage(id, rowId = id) {
     if (version !== state.detailVersion) return;
     state.current = message;
     byId("subject").textContent = message.subject;
-    showConversation(message, rowId);
-    const sender = byId("sender");
-    const name = displayName(message.from_address);
-    sender.replaceChildren(makeNode("strong", name));
-    if (name !== message.from_address) {
-      sender.append(document.createTextNode("<" + (message.from_address.match(/<([^<>]+)>$/)?.[1] ?? "") + ">"));
-    }
-    byId("recipients").textContent = "To: " + (message.recipients.join(", ") || state.address);
-    const time = byId("time");
-    time.dateTime = message.created_at;
-    time.textContent = new Date(message.created_at).toLocaleString(undefined, {
-      dateStyle: "medium", timeStyle: "short",
-    });
-    byId("body").textContent = message.body;
-    byId("attachments").replaceChildren(...message.attachments.map((attachment) => {
-      const item = document.createElement("li");
-      const button = makeNode("button", attachment.name, "outline");
-      button.addEventListener("click", () => download(message.id, attachment, button));
-      item.append(button);
-      return item;
-    }));
-    const trashed = Boolean(message.trashed_at);
-    byId("reply").hidden = trashed || message.folder !== "inbox" || !message.reply_to;
-    byId("forward").hidden = trashed || !state.mailboxActions;
-    byId("move-message").hidden = !state.mailboxActions;
-    byId("move-message").textContent = trashed ? "Restore" : "Move to Trash";
+    showConversation(message);
     byId("reading-status").hidden = true;
     byId("message").hidden = false;
-    byId("reader").scrollTop = 0;
+    const reader = byId("reader");
+    reader.scrollTop = showLatest ? reader.scrollHeight : 0;
     if (matchMedia("(max-width: 720px)").matches) byId("back").focus();
 
     const unread = (message.folder === "inbox" && !message.read_at)
@@ -274,14 +278,18 @@ function compose(message = null, mode = "new") {
   byId(replyId ? "draft-body" : "to").focus();
 }
 
-async function moveCurrentMessage() {
-  const { id, trashed_at: trashed } = state.current;
+async function moveMessage(message, button) {
+  const { id, trashed_at: trashed } = message;
+  const currentId = state.current?.id;
+  const selected = state.selected;
   const action = trashed ? "restore" : "trash";
-  const button = byId("move-message");
   button.disabled = true;
   try {
     const result = await get("/messages/" + id + "/" + action, { method: "POST" });
-    if (state.current?.id === id) closeReader();
+    if (state.current?.id === currentId) {
+      if (currentId === id) closeReader();
+      else await showMessage(currentId, selected);
+    }
     notify(trashed ? "Restored to " + (result.folder === "sent" ? "Sent." : "Inbox.") : "Moved to Trash.");
     await refresh();
   } catch (error) {
@@ -358,9 +366,9 @@ byId("write").addEventListener("submit", async (event) => {
     state.draft = null;
     editor.close();
     notify("Message sent.");
-    if (draft.replyId === state.current?.id) {
-      byId("conversation").open = true;
-      await showMessage(sent.id, state.selected);
+    if (draft.replyId && (draft.replyId === state.current?.id ||
+        state.current?.thread?.some((item) => item.id === draft.replyId))) {
+      await showMessage(sent.id, state.selected, true);
     }
     if (state.folder === "sent") await refresh();
   } catch (error) {
@@ -398,9 +406,6 @@ byId("back").addEventListener("click", () => closeReader(true));
 byId("refresh").addEventListener("click", () => refresh());
 byId("more").addEventListener("click", () => refresh(true));
 byId("compose").addEventListener("click", () => compose());
-byId("reply").addEventListener("click", () => compose(state.current, "reply"));
-byId("forward").addEventListener("click", () => compose(state.current, "forward"));
-byId("move-message").addEventListener("click", moveCurrentMessage);
 byId("close-editor").addEventListener("click", () => editor.close());
 editor.addEventListener("cancel", (event) => { if (state.sending) event.preventDefault(); });
 function showSignIn() {

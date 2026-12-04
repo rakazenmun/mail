@@ -128,7 +128,7 @@ async function readMessage(mailbox, id) {
 async function messageWithConversation(mailbox, id) {
   const { delivery_key, ...message } = await readMessage(mailbox, id);
   const thread = message.trashed_at ? [] : await sql`select id, folder, from_address, recipients,
-    subject, created_at, read_at from wnbase_mail.messages
+    subject, body, reply_to, attachments, created_at, read_at from wnbase_mail.messages
     where mailbox = ${mailbox} and trashed_at is null and ${conversationKey()} = (
       select ${conversationKey()} from wnbase_mail.messages where id = ${id} and mailbox = ${mailbox}
     )
@@ -205,6 +205,27 @@ async function listMessages(mailbox, params) {
   return { folder, messages, next: rows.length > 40 ? messages.at(-1).id : null };
 }
 
+async function fetchSentMessageId(providerId) {
+  try {
+    const email = await resend("/emails/" + providerId, undefined, undefined, 2500);
+    return normalizeMessageId(email.message_id);
+  } catch {
+    return null;
+  }
+}
+
+async function completeSentMessageId(mailbox, id, providerId) {
+  for (const delay of [1_500, 4_000, 10_000]) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const messageId = await fetchSentMessageId(providerId);
+    if (messageId) {
+      await sql`update wnbase_mail.messages set message_id = ${messageId}
+        where id = ${id} and mailbox = ${mailbox} and message_id is null`;
+      return;
+    }
+  }
+}
+
 async function sendMessage(mailbox, input) {
   const { id, replyId, forwardId } = input;
   const subject = String(input.subject ?? "").trim();
@@ -242,21 +263,20 @@ async function sendMessage(mailbox, input) {
     from: mailbox, reply_to: mailbox, to, subject, text: body, headers,
     ...(files.length ? { attachments: files } : {}),
   }, "send/" + mailbox + "/" + id);
-  let sentMessageId = normalizeMessageId(delivery.message_id);
-  if (!sentMessageId && uuid.test(delivery.id ?? "")) {
-    try {
-      const sentEmail = await resend("/emails/" + delivery.id, undefined, undefined, 2500);
-      sentMessageId = normalizeMessageId(sentEmail.message_id);
-    } catch {
-      // The provider has already accepted the message.
-    }
-  }
+  const providerId = uuid.test(delivery.id ?? "") ? delivery.id : null;
+  const sentMessageId = normalizeMessageId(delivery.message_id) ??
+    (providerId ? await fetchSentMessageId(providerId) : null);
   const [sent] = await sql`insert into wnbase_mail.messages
     (mailbox, folder, delivery_key, from_address, recipients, subject, body, attachments, message_id, refs, read_at)
     values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body},
       ${sql.json(source?.attachments ?? [])}, ${sentMessageId}, ${headers.References ?? null}, now())
     on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
     returning id`;
+  if (!sentMessageId && providerId && typeof EdgeRuntime !== "undefined") {
+    EdgeRuntime.waitUntil(completeSentMessageId(mailbox, sent.id, providerId).catch((error) => {
+      console.error("Could not save outbound Message-ID", error.name);
+    }));
+  }
   return sent;
 }
 
