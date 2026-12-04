@@ -6,10 +6,14 @@ const editor = byId("editor");
 const settings = byId("settings");
 const state = {
   clerk: null, address: "", folder: "inbox", messages: [], next: null, selected: null,
-  current: null, mailboxActions: false, listVersion: 0, detailVersion: 0, draft: null, sending: false,
+  current: null, photo: "", composerTools: false, marked: new Set(), mailboxActions: false, listVersion: 0, detailVersion: 0, draft: null, sending: false,
 };
 let searchTimer;
 let noticeTimer;
+let draftTimer;
+let undoId;
+let bulkBusy = false;
+let attachmentReads = 0;
 let signingOut = false;
 let signInMounted = false;
 const homeUrl = location.origin + location.pathname;
@@ -53,12 +57,14 @@ async function get(path, options = {}) {
   return await (await api(path, options)).json();
 }
 
-function notify(message) {
+function notify(message, undo = null) {
   clearTimeout(noticeTimer);
   const output = byId("notice");
-  output.textContent = message;
+  byId("notice-text").textContent = message;
+  undoId = undo;
+  byId("undo").hidden = !undo;
   output.hidden = false;
-  noticeTimer = setTimeout(() => { output.hidden = true; }, 5500);
+  noticeTimer = setTimeout(() => { output.hidden = true; }, undo ? 15000 : 5500);
 }
 
 function displayName(address) {
@@ -84,16 +90,32 @@ function renderList(status) {
       button.type = "button";
       button.dataset.messageId = item.id;
       button.setAttribute("aria-pressed", item.id === state.selected);
-      button.classList.toggle("unread", state.folder === "inbox" && !(item.all_read ?? item.read_at));
-      const who = (item.folder ?? state.folder) === "sent" ? "To: " + item.recipients.join(", ") : displayName(item.from_address);
+      button.classList.toggle("unread", ["inbox", "all"].includes(state.folder) && !(item.all_read ?? item.read_at));
+      const who = state.folder === "drafts" ? "To: " + (item.draft_to || "(No recipients)") : (item.folder ?? state.folder) === "sent" ? "To: " + item.recipients.join(", ") : displayName(item.from_address);
       const time = makeNode("time", shortTime(item.created_at));
       time.dateTime = item.created_at;
       if (item.thread_count > 1) time.prepend(makeNode("span", item.thread_count, "thread-count"));
       button.append(makeNode("span", who, "row-person"), time,
-        makeNode("span", item.subject, "row-subject"), makeNode("span", item.preview, "preview"));
-      return button;
+        makeNode("span", item.subject || "(No subject)", "row-subject"), makeNode("span", item.preview, "preview"));
+      if (!canBulk()) return button;
+      const row = makeNode("div", "", "selectable-row");
+      const check = makeNode("input", "");
+      check.type = "checkbox";
+      check.checked = state.marked.has(item.id);
+      check.setAttribute("aria-label", "Select " + (item.subject || "conversation"));
+      check.addEventListener("change", () => {
+        if (check.checked && state.marked.size >= 40) {
+          check.checked = false;
+          notify("Select up to 40 conversations.");
+        } else if (check.checked) state.marked.add(item.id);
+        else state.marked.delete(item.id);
+        syncBulk();
+      });
+      row.append(check, button);
+      return row;
     }));
   }
+  syncBulk();
   byId("more").hidden = Boolean(status) || !state.next;
 }
 
@@ -111,7 +133,7 @@ async function refresh(loadMore = false, background = false) {
   byId("more").disabled = true;
   if (!background && !loadMore && !state.messages.length) renderList("Loading messages…");
   try {
-    const page = await get("/messages?" + params);
+    const page = await get((state.folder === "drafts" ? "/drafts?" : "/messages?") + params);
     if (version !== state.listVersion) return;
     if (background && JSON.stringify(state.messages) === JSON.stringify(page.messages) &&
         state.next === page.next) return;
@@ -152,8 +174,18 @@ function showConversation(message) {
     const header = makeNode("div", "", "message-header");
     const address = makeNode("div", "", "message-addresses");
     const sender = item.folder === "sent" ? "You" : displayName(item.from_address);
+    if (item.folder === "sent" && state.photo) {
+      const avatar = makeNode("img", "", "mail-avatar");
+      avatar.src = state.photo;
+      avatar.alt = "";
+      header.append(avatar);
+    }
     address.append(makeNode("strong", sender),
       makeNode("div", "To: " + (item.recipients.join(", ") || state.address), "muted"));
+    if (item.cc?.length) address.append(makeNode("div", "Cc: " + item.cc.join(", "), "muted"));
+    if (item.folder === "sent" && item.bcc?.length) {
+      address.append(makeNode("div", "Bcc: " + item.bcc.join(", "), "muted"));
+    }
     const time = makeNode("time", new Date(item.created_at).toLocaleString(undefined, {
       dateStyle: "medium", timeStyle: "short",
     }), "muted");
@@ -177,10 +209,21 @@ function showConversation(message) {
     };
     if (!item.trashed_at && item.folder === "inbox" && item.reply_to) {
       action("Reply", () => compose(item, "reply"));
+      if (state.composerTools && replyAllRecipients(item).length) {
+        action("Reply All", () => compose(item, "reply-all"));
+      }
     }
     if (state.mailboxActions) {
       if (!item.trashed_at) action("Forward", () => compose(item, "forward"));
-      action(item.trashed_at ? "Restore" : "Move to Trash", (button) => moveMessage(item, button));
+      if (state.composerTools && !item.trashed_at && item.folder === "inbox") {
+        action(item.archived_at ? "Move to Inbox" : "Archive",
+          () => applyAction(item.archived_at ? "unarchive" : "archive", [item.id]));
+        action("Mark unread", () => applyAction("unread", [item.id]));
+      }
+      action(item.trashed_at ? "Restore" : "Move to Trash", (button) => {
+        if (state.composerTools && !item.trashed_at) return applyAction("trash", [item.id], true);
+        return moveMessage(item, button);
+      });
     }
     card.append(actions);
     return card;
@@ -245,38 +288,250 @@ async function download(id, attachment, button) {
   }
 }
 
-function compose(message = null, mode = "new") {
-  const replyId = mode === "reply" ? message.id : null;
-  const forwardId = mode === "forward" ? message.id : null;
-  if (!state.draft || state.draft.replyId !== replyId || state.draft.forwardId !== forwardId) {
-    let subject = message?.subject ?? "";
-    let body = "";
-    if (replyId && !/^re:/i.test(subject)) subject = "Re: " + subject;
-    if (forwardId) {
-      if (!/^fwd:/i.test(subject)) subject = "Fwd: " + subject;
-      body = "\n\n---------- Forwarded message ----------\n" +
-        "From: " + message.from_address + "\n" +
-        "Date: " + new Date(message.created_at).toLocaleString() + "\n" +
-        "Subject: " + message.subject + "\n" +
-        "To: " + message.recipients.join(", ") + "\n\n" + message.body;
-    }
-    state.draft = {
-      replyId, forwardId, id: crypto.randomUUID(),
-      to: replyId ? message.reply_to : "", subject: subject.slice(0, 260), body,
-    };
-  }
-  byId("editor-title").textContent = replyId ? "Reply" : forwardId ? "Forward" : "New message";
-  byId("from").textContent = state.address;
-  byId("to").value = state.draft.to;
-  byId("draft-subject").value = state.draft.subject;
-  byId("draft-body").value = state.draft.body;
-  const fileCount = forwardId ? message.attachments.length : 0;
-  byId("forward-files").hidden = !fileCount;
-  byId("forward-files").textContent = fileCount === 1 ? "Includes 1 attachment" : "Includes " + fileCount + " attachments";
-  byId("send-error").textContent = "";
-  editor.showModal();
-  byId(replyId ? "draft-body" : "to").focus();
+function canBulk() {
+  return state.composerTools && ["inbox", "all", "sent"].includes(state.folder);
 }
+
+function syncBulk() {
+  byId("bulk-toolbar").hidden = !canBulk();
+  const total = state.marked.size;
+  const available = state.messages.slice(0, 40);
+  const select = byId("select-page");
+  select.checked = available.length > 0 && available.every((item) => state.marked.has(item.id));
+  select.indeterminate = total > 0 && !select.checked;
+  select.disabled = bulkBusy || !available.length;
+  for (const key of ["archive", "trash", "unread"]) {
+    const button = byId("bulk-" + key);
+    button.hidden = key !== "trash" && state.folder === "sent";
+    button.disabled = bulkBusy || !total;
+  }
+}
+
+async function applyAction(action, ids, messageOnly = false) {
+  if (bulkBusy || !ids.length) return;
+  bulkBusy = true;
+  syncBulk();
+  try {
+    const { undo } = await get("/messages/actions", { method: "POST", body: JSON.stringify({ ids, action, messageOnly }) });
+    state.marked.clear();
+    closeReader();
+    const messages = { archive: "Archived.", trash: "Moved to Trash.", unread: "Marked unread.", unarchive: "Moved to Inbox." };
+    notify(undo ? messages[action] : "No messages changed.", undo);
+    await refresh();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    bulkBusy = false;
+    syncBulk();
+  }
+}
+
+byId("select-page").addEventListener("change", (event) => {
+  state.marked = new Set(event.target.checked ? state.messages.slice(0, 40).map((message) => message.id) : []);
+  renderList();
+});
+for (const action of ["archive", "trash", "unread"]) {
+  byId("bulk-" + action).addEventListener("click", () => applyAction(action, [...state.marked]));
+}
+byId("undo").addEventListener("click", async () => {
+  const button = byId("undo");
+  button.disabled = true;
+  try {
+    await get("/messages/undo", { method: "POST", body: JSON.stringify({ id: undoId }) });
+    notify("Action undone.");
+    await refresh();
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+const draftFields = { to: "to", cc: "cc", bcc: "bcc", "draft-subject": "subject", "draft-body": "body" };
+const recipients = (value) => value.split(/[,;]/).map((email) => email.trim()).filter(Boolean);
+const emailOnly = (value) => (value.match(/<([^<>]+)>$/)?.[1] ?? value).trim().toLowerCase();
+
+function replyAllRecipients(message) {
+  const omit = new Set([emailOnly(state.address), emailOnly(message.reply_to)]);
+  const addresses = [...message.recipients, ...(message.cc ?? [])].map(emailOnly).filter((email) => email.includes("@"));
+  return [...new Set(addresses)].filter((email) => !omit.has(email));
+}
+
+function draftPayload(draft) {
+  return { to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, body: draft.body,
+    files: draft.files, id: draft.id, replyId: draft.replyId, forwardId: draft.forwardId };
+}
+
+function saveDraft(draft = state.draft) {
+  clearTimeout(draftTimer);
+  if (!draft || !state.composerTools) return Promise.resolve();
+  if (draft.saving) return draft.saving;
+  if (!draft.dirty) return Promise.resolve();
+  draft.saving = (async () => {
+    while (draft.dirty && draft === state.draft) {
+      draft.dirty = false;
+      byId("draft-status").textContent = "Saving…";
+      try {
+        const saved = await get("/drafts/" + draft.draftId, { method: "POST",
+          body: JSON.stringify({ revision: draft.revision, payload: draftPayload(draft) }) });
+        draft.revision = saved.revision;
+        if (draft === state.draft) byId("draft-status").textContent = "Saved to Drafts";
+      } catch (error) {
+        draft.dirty = true;
+        if (draft === state.draft) byId("draft-status").textContent = "Draft not saved. " + error.message;
+        throw error;
+      }
+    }
+  })().finally(() => { draft.saving = null; });
+  return draft.saving;
+}
+
+function draftChanged() {
+  state.draft.id = crypto.randomUUID();
+  state.draft.dirty = true;
+  byId("draft-status").textContent = "Unsaved changes";
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => void saveDraft().catch(() => {}), 300);
+}
+
+function showDraftFiles() {
+  byId("draft-files").replaceChildren(...state.draft.files.map((file, index) => {
+    const row = makeNode("li", "");
+    const size = new Intl.NumberFormat(undefined, { style: "unit", unit: "kilobyte", maximumFractionDigits: 1 });
+    row.append(makeNode("span", file.name + " · " + size.format(file.size / 1000)));
+    const remove = makeNode("button", "Remove", "outline");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove " + file.name);
+    remove.addEventListener("click", () => {
+      state.draft.files = state.draft.files.filter((_, i) => i !== index);
+      draftChanged();
+      showDraftFiles();
+    });
+    row.append(remove);
+    return row;
+  }));
+}
+
+function openDraft(draft, mode, fileCount = 0) {
+  state.draft = draft;
+  byId("editor-title").textContent = { reply: "Reply", "reply-all": "Reply All", forward: "Forward", new: "New message", draft: "Draft" }[mode];
+  byId("from").textContent = state.address;
+  const photo = byId("from-avatar");
+  photo.hidden = !state.photo;
+  if (state.photo) photo.src = state.photo;
+  else photo.removeAttribute("src");
+  for (const [element, key] of Object.entries(draftFields)) byId(element).value = draft[key];
+  byId("forward-files").hidden = !draft.forwardId;
+  byId("forward-files").textContent = fileCount ? "Includes original attachments (" + fileCount + ")" : "Includes any original attachments.";
+  byId("draft-status").textContent = draft.revision ? "Saved to Drafts" : "";
+  byId("send-error").textContent = "";
+  showDraftFiles();
+  editor.showModal();
+  byId(draft.replyId ? "draft-body" : "to").focus();
+}
+
+function compose(message = null, mode = "new") {
+  const replyId = mode.startsWith("reply") ? message.id : null;
+  const forwardId = mode === "forward" ? message.id : null;
+  let subject = message?.subject ?? "";
+  let body = "";
+  if (replyId && !/^re:/i.test(subject)) subject = "Re: " + subject;
+  if (forwardId) {
+    if (!/^fwd:/i.test(subject)) subject = "Fwd: " + subject;
+    body = "\n\n---------- Forwarded message ----------\n" +
+      "From: " + message.from_address + "\n" +
+      "Date: " + new Date(message.created_at).toLocaleString() + "\n" +
+      "Subject: " + message.subject + "\n" +
+      "To: " + message.recipients.join(", ") + "\n\n" + message.body;
+  }
+  openDraft({
+    replyId, forwardId, id: crypto.randomUUID(), draftId: crypto.randomUUID(), revision: 0,
+    to: replyId ? message.reply_to : "", cc: mode === "reply-all" ? replyAllRecipients(message).join(", ") : "",
+    bcc: "", subject: subject.slice(0, 260), body: body.slice(0, 100_000), files: [],
+  }, mode, message?.attachments.length);
+}
+
+let draftOpenVersion = 0;
+async function resumeDraft(id) {
+  const version = ++draftOpenVersion;
+  const owner = state.address;
+  try {
+    const { payload, revision } = await get("/drafts/" + id);
+    if (version === draftOpenVersion && state.address === owner && state.folder === "drafts" && !editor.open) {
+      openDraft({ ...payload, draftId: id, revision }, "draft");
+    }
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function closeDraft(discard = false) {
+  const draft = state.draft;
+  if (state.sending || attachmentReads || !editor.open) return;
+  clearTimeout(draftTimer);
+  try {
+    await draft?.saving;
+    if (discard) {
+      if (draft?.revision) await get("/drafts/" + draft.draftId + "/discard", { method: "POST",
+        body: JSON.stringify({ revision: draft.revision }) });
+    } else await saveDraft(draft);
+    state.draft = null;
+    editor.close();
+    if (state.folder === "drafts") await refresh();
+  } catch (error) {
+    byId("send-error").textContent = error.message;
+  }
+}
+
+window.addEventListener("beforeunload", (event) => {
+  if (!state.composerTools || !(state.draft?.dirty || state.draft?.saving || attachmentReads)) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
+async function addDraftFiles(selected) {
+  const draft = state.draft;
+  if (!draft || state.sending || attachmentReads || !selected.length) return;
+  const files = [...selected];
+  const size = [...files, ...draft.files].reduce((sum, file) => sum + file.size, 0);
+  if (files.length + draft.files.length > 8 || size > 4 * 1024 * 1024 || files.some((file) => !file.size)) {
+    byId("send-error").textContent = "Attach up to 8 nonempty files totaling 4 MiB.";
+    return;
+  }
+  attachmentReads++;
+  byId("send").disabled = true;
+  try {
+    const incoming = await Promise.all(files.map((file) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ name: file.name, size: file.size, content: reader.result.split(",")[1] });
+      reader.onerror = () => reject(new Error("Could not read " + file.name));
+      reader.readAsDataURL(file);
+    })));
+    if (state.draft !== draft) return;
+    draft.files = [...draft.files, ...incoming];
+    byId("send-error").textContent = "";
+    showDraftFiles();
+    draftChanged();
+  } catch (error) {
+    byId("send-error").textContent = error.message;
+  } finally {
+    attachmentReads--;
+    byId("send").disabled = false;
+  }
+}
+
+byId("attach-files").addEventListener("change", (event) => {
+  void addDraftFiles(event.target.files);
+  event.target.value = "";
+});
+editor.addEventListener("dragover", (event) => {
+  if (state.composerTools && event.dataTransfer.types.includes("Files")) event.preventDefault();
+});
+editor.addEventListener("drop", (event) => {
+  if (!state.composerTools || !event.dataTransfer.files.length) return;
+  event.preventDefault();
+  void addDraftFiles(event.dataTransfer.files);
+});
 
 async function moveMessage(message, button) {
   const { id, trashed_at: trashed } = message;
@@ -343,26 +598,31 @@ byId("forwarding-verify").addEventListener("submit", (event) => {
 });
 byId("disable-forwarding").addEventListener("click", () => updateForwarding("/disable", {}));
 
-for (const [element, key] of [["to", "to"], ["draft-subject", "subject"], ["draft-body", "body"]]) {
+for (const [element, key] of Object.entries(draftFields)) {
   byId(element).addEventListener("input", (event) => {
     state.draft[key] = event.target.value;
-    state.draft.id = crypto.randomUUID();
+    if (state.composerTools) draftChanged();
+    else state.draft.id = crypto.randomUUID();
   });
 }
 
 byId("write").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (state.sending) return;
+  if (state.sending || attachmentReads) return;
   state.sending = true;
-  const fields = ["send", "close-editor", "to", "draft-subject", "draft-body"];
-  fields.forEach((id) => { byId(id).disabled = true; });
+  const fields = [...editor.querySelectorAll("button,input,textarea")];
+  fields.forEach((field) => { field.disabled = true; });
   byId("send-error").textContent = "";
   byId("send").textContent = "Sending…";
   try {
     const draft = state.draft;
+    await saveDraft(draft);
+    if (draft !== state.draft) return;
     const sent = await get("/send", { method: "POST", body: JSON.stringify({
-      ...draft, to: draft.to.split(/[,;]/).map((entry) => entry.trim()).filter(Boolean),
+      ...draftPayload(draft), draftId: draft.draftId, revision: draft.revision,
+      to: recipients(draft.to), cc: recipients(draft.cc), bcc: recipients(draft.bcc),
     }) });
+    clearTimeout(draftTimer);
     state.draft = null;
     editor.close();
     notify("Message sent.");
@@ -370,11 +630,11 @@ byId("write").addEventListener("submit", async (event) => {
         state.current?.thread?.some((item) => item.id === draft.replyId))) {
       await showMessage(sent.id, state.selected, true);
     }
-    if (state.folder === "sent") await refresh();
+    if (["sent", "all", "drafts"].includes(state.folder)) await refresh();
   } catch (error) {
     byId("send-error").textContent = error.message;
   } finally {
-    fields.forEach((id) => { byId(id).disabled = false; });
+    fields.forEach((field) => { field.disabled = false; });
     state.sending = false;
     byId("send").textContent = "Send";
   }
@@ -384,6 +644,8 @@ for (const button of folderButtons) {
   button.addEventListener("click", () => {
     clearTimeout(searchTimer);
     state.folder = button.dataset.folder;
+    state.marked.clear();
+    ++draftOpenVersion;
     for (const item of folderButtons) item.removeAttribute("aria-current");
     button.setAttribute("aria-current", "page");
     byId("folder-heading").textContent = button.textContent;
@@ -396,18 +658,23 @@ for (const button of folderButtons) {
 }
 byId("messages").addEventListener("click", (event) => {
   const row = event.target.closest("[data-message-id]");
-  if (row) void showMessage(row.dataset.messageId);
+  if (row) void (state.folder === "drafts" ? resumeDraft(row.dataset.messageId) : showMessage(row.dataset.messageId));
 });
 byId("search").addEventListener("input", () => {
   clearTimeout(searchTimer);
+  state.marked.clear();
   searchTimer = setTimeout(() => { void refresh(); }, 240);
 });
 byId("back").addEventListener("click", () => closeReader(true));
 byId("refresh").addEventListener("click", () => refresh());
 byId("more").addEventListener("click", () => refresh(true));
 byId("compose").addEventListener("click", () => compose());
-byId("close-editor").addEventListener("click", () => editor.close());
-editor.addEventListener("cancel", (event) => { if (state.sending) event.preventDefault(); });
+byId("close-editor").addEventListener("click", () => closeDraft());
+byId("discard-draft").addEventListener("click", () => closeDraft(true));
+editor.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  void closeDraft();
+});
 function showSignIn() {
   if (signInMounted) return;
   signInMounted = true;
@@ -478,6 +745,7 @@ async function start() {
       state.messages = [];
       state.next = null;
       state.draft = null;
+      state.marked.clear();
       closeReader();
       editor.close();
       settings.close();
@@ -499,12 +767,17 @@ async function start() {
       if (current !== sessionId || signingOut) return;
       state.address = mailbox;
       state.mailboxActions = Boolean(features?.mailboxActions);
+      state.composerTools = Boolean(features?.composerTools);
+      for (const id of ["cc-row", "bcc-row", "compose-attachments", "discard-draft"]) byId(id).hidden = !state.composerTools;
+      for (const folder of ["drafts", "all"]) document.querySelector('[data-folder="' + folder + '"]').hidden = !state.composerTools;
+      byId("search").placeholder = state.composerTools ? "Search mail · from:, to:, is:unread, has:attachment" : "Search mail";
       byId("open-settings").hidden = !state.mailboxActions;
       document.querySelector('[data-folder="trash"]').hidden = !state.mailboxActions;
       const user = state.clerk.user;
       byId("account-name").textContent = user?.fullName || user?.username || mailbox.split("@")[0];
       const avatar = byId("account-avatar");
-      avatar.hidden = !user?.imageUrl;
+      state.photo = user?.imageUrl || "";
+      avatar.hidden = !state.photo;
       if (user?.imageUrl) avatar.src = user.imageUrl;
       else avatar.removeAttribute("src");
       byId("mailbox").textContent = mailbox;

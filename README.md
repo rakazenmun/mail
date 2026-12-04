@@ -1,6 +1,6 @@
 # WNBase Mail
 
-A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, Trash, search, Compose, Reply, Forward, private attachment downloads, and verified Gmail auto-forwarding.
+A static GitHub Pages mailbox for Clerk users at `username@wnbase.com`. Clerk handles sign-in, a Supabase Edge Function handles mail operations, and Resend sends and receives. The portal includes Inbox, Sent, Trash, search, Compose, Reply, Forward, private attachment downloads, verified Gmail auto-forwarding, synchronized drafts, attachments, Cc/Bcc, Reply All, All Mail, bulk actions with undo, and search operators.
 
 ## CI/CD
 
@@ -10,9 +10,18 @@ Enable the deploy job once by adding a scoped Supabase personal access token as 
 
 Apply production SQL migrations separately before deploying changes that depend on them. The function deploy does not run migrations against the shared Supabase database.
 
+## Mailbox tools
+
+- Drafts save to your mailbox across devices. Wait for **Saved to Drafts** before leaving a tab. When someone edits the same draft elsewhere, reopen it from **Drafts** to read the latest copy.
+- Attach up to eight files totaling 4 MiB. Compose supports the file picker and dropping files into the dialog.
+- **Reply All** fills To and Cc from the original message while omitting your mailbox. Bcc addresses stay private to the sender.
+- **Archive** removes a conversation from Inbox. Find it in **All Mail**, or mark it unread. Select up to 40 conversations for bulk actions. **Undo** is available in the confirmation message.
+- Search supports plain text, quoted phrases, and combinations like `from:maya to:william is:unread has:attachment`.
+- The Clerk photo appears on Compose and your sent messages inside WNBase Mail.
+
 ## 1. Set up your existing Supabase project
 
-1. In Supabase **SQL Editor**, run [the base migration](supabase/migrations/20261201172200_wnbase_mail.sql), then [the Trash and forwarding migration](supabase/migrations/20261203002000_mail_trash_and_forwarding.sql). For an existing installation where the base migration is applied, run only the second migration before deploying the updated function. The frontend displays the new controls once the API reports them available.
+1. In Supabase **SQL Editor**, run [the base migration](supabase/migrations/20261201172200_wnbase_mail.sql), then [the Trash and forwarding migration](supabase/migrations/20261203002000_mail_trash_and_forwarding.sql) and [the composer and organization migration](supabase/migrations/20261204020000_mail_composer_and_organization.sql). For an existing installation with Trash and forwarding, run only the final migration before deploying the updated function. The frontend displays the new controls once the API reports them available.
 2. In Clerk, copy your existing production instance’s **Publishable key** and **Frontend API URL**. Use the same Clerk instance your employees already use. Allow sign-in redirects to `https://mail.wnbase.com/` in your Clerk configuration where applicable. The portal uses hash routing for Clerk’s embedded sign-in.
 3. Copy `.env.example` to `.env`. Set `CLERK_ISSUER` to the exact origin that issues your existing Clerk session tokens, with no trailing slash. Keep `MAIL_ORIGIN=https://mail.wnbase.com`. Create a **full-access** Resend API key for sending and reading received messages and put it in `RESEND_API_KEY`. Add the webhook signing secret from step 3. The function uses the Supabase database connection and service role provided by the project. You can optionally set `MAIL_DATABASE_URL` to an SSL-enabled transaction pooler URL.
 4. Deploy from the repository folder with the Supabase CLI. Replace `YOUR_PROJECT_REF` in both commands.

@@ -118,8 +118,8 @@ async function mailboxFor(request, provision) {
 
 async function readMessage(mailbox, id) {
   if (!uuid.test(id ?? "")) throw new HttpError(404, "Message unavailable.");
-  const [message] = await sql`select id, folder, delivery_key, from_address, recipients, subject, body, reply_to,
-    message_id, refs, attachments, created_at, read_at, trashed_at from wnbase_mail.messages
+  const [message] = await sql`select id, folder, delivery_key, from_address, recipients, subject, body, reply_to, cc, bcc,
+    message_id, refs, attachments, created_at, read_at, trashed_at, archived_at from wnbase_mail.messages
     where id = ${id} and mailbox = ${mailbox}`;
   if (!message) throw new HttpError(404, "Message unavailable.");
   return message;
@@ -128,7 +128,7 @@ async function readMessage(mailbox, id) {
 async function messageWithConversation(mailbox, id) {
   const { delivery_key, ...message } = await readMessage(mailbox, id);
   const thread = message.trashed_at ? [] : await sql`select id, folder, from_address, recipients,
-    subject, body, reply_to, attachments, created_at, read_at from wnbase_mail.messages
+    subject, body, reply_to, cc, bcc, attachments, created_at, read_at, archived_at from wnbase_mail.messages
     where mailbox = ${mailbox} and trashed_at is null and ${conversationKey()} = (
       select ${conversationKey()} from wnbase_mail.messages where id = ${id} and mailbox = ${mailbox}
     )
@@ -177,17 +177,31 @@ async function moveMessage(mailbox, id, trash) {
   return message;
 }
 
+function searchMessages(query) {
+  const tokens = query.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const filters = tokens.map((token) => {
+    const value = token.replaceAll('"', '').toLowerCase();
+    if (value === "is:unread") return sql`read_at is null`;
+    if (value === "has:attachment") return sql`jsonb_array_length(attachments) > 0`;
+    if (value.startsWith("from:") && value.length > 5) return sql`strpos(lower(from_address), ${value.slice(5)}) > 0`;
+    if (value.startsWith("to:") && value.length > 3) return sql`strpos(lower(array_to_string(recipients || cc || bcc, ' ')), ${value.slice(3)}) > 0`;
+    return sql`strpos(lower(concat_ws(' ', from_address, array_to_string(recipients || cc || bcc, ' '), subject, body)), ${value}) > 0`;
+  });
+  return filters.reduce((where, condition) => sql`${where} and (${condition})`, sql``);
+}
+
 async function listMessages(mailbox, params) {
   const requested = params.get("folder");
-  const folder = requested === "sent" || requested === "trash" ? requested : "inbox";
-  const folderFilter = folder === "trash" ? sql`trashed_at is not null`
-    : sql`folder = ${folder} and trashed_at is null`;
-  const term = (params.get("q") ?? "").slice(0, 160).trim();
+  const folder = ["sent", "trash", "all"].includes(requested) ? requested : "inbox";
+  const folderFilter = {
+    trash: sql`trashed_at is not null`,
+    all: sql`trashed_at is null`,
+    sent: sql`folder = 'sent' and trashed_at is null`,
+    inbox: sql`folder = 'inbox' and trashed_at is null and archived_at is null`,
+  }[folder];
   const cursor = params.get("before");
   if (cursor && !uuid.test(cursor)) throw new HttpError(400, "Invalid page cursor.");
-  const search = term ? sql`and (
-    strpos(lower(from_address || ' ' || array_to_string(recipients, ' ') || ' ' || subject), lower(${term})) > 0
-    or strpos(lower(body), lower(${term})) > 0)` : sql``;
+  const search = searchMessages((params.get("q") ?? "").slice(0, 240));
   const page = cursor ? sql`and (created_at, id) < (
     select created_at, id from wnbase_mail.messages
     where id = ${cursor} and mailbox = ${mailbox})` : sql``;
@@ -196,7 +210,7 @@ async function listMessages(mailbox, params) {
     select id, folder, from_address, recipients, subject, left(body, 180) as preview, read_at, created_at,
       row_number() over (partition by ${grouping} order by created_at desc, id desc) as position,
       count(*) over (partition by ${grouping})::int as thread_count,
-      bool_and(read_at is not null) over (partition by ${grouping}) as all_read
+      bool_and(folder = 'sent' or read_at is not null) over (partition by ${grouping}) as all_read
     from wnbase_mail.messages where mailbox = ${mailbox} and ${folderFilter} ${search}
   )
   select id, folder, from_address, recipients, subject, preview, read_at, created_at, thread_count, all_read
@@ -226,18 +240,158 @@ async function completeSentMessageId(mailbox, id, providerId) {
   }
 }
 
+const addresses = (values) => Array.isArray(values) ? [...new Set(values.map(bareAddress))] : [];
+const maxFileBytes = 4 * 1024 * 1024;
+
+function composeFiles(files) {
+  if (!Array.isArray(files ?? []) || (files?.length ?? 0) > 8) {
+    throw new HttpError(400, "You can attach up to eight files.");
+  }
+  let total = 0;
+  return (files ?? []).map((file) => {
+    if (typeof file?.name !== "string" || !file.name.trim() || file.name.length > 240 ||
+        /[\x00-\x1f\x7f/\\]/.test(file.name) || typeof file.content !== "string" ||
+        file.content.length > Math.ceil(maxFileBytes / 3) * 4 || !file.content ||
+        file.content.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(file.content)) {
+      throw new HttpError(400, "Invalid attachment.");
+    }
+    const size = Buffer.from(file.content, "base64").length;
+    total += size;
+    if (total > maxFileBytes) throw new HttpError(413, "Attachments can total up to 4 MiB.");
+    return { name: file.name, content: file.content, size };
+  });
+}
+
+async function saveOutgoingFiles(mailbox, sendId, files) {
+  return await Promise.all(files.map(async (file, index) => {
+    const bytes = Buffer.from(file.content, "base64");
+    const digest = Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+    const id = index + "-" + digest;
+    const path = "sent/" + encodeURIComponent(mailbox) + "/" + sendId + "/" + id;
+    await storageRequest(attachmentObject(path), {
+      method: "POST", body: bytes, headers: { "Content-Type": "application/octet-stream", "x-upsert": "true" },
+    });
+    return { id, name: file.name, size: file.size, path };
+  }));
+}
+
+async function listDrafts(mailbox, params) {
+  const query = (params.get("q") ?? "").slice(0, 240).toLowerCase();
+  const cursor = params.get("before");
+  if (cursor && !uuid.test(cursor)) throw new HttpError(400, "Invalid page cursor.");
+  const page = cursor ? sql`and (updated_at, id) < (select updated_at, id from wnbase_mail.drafts
+    where mailbox = ${mailbox} and id = ${cursor})` : sql``;
+  const rows = await sql`select id, coalesce(payload->>'subject', '') as subject, payload->>'to' as draft_to,
+    left(payload->>'body', 180) as preview, updated_at as created_at from wnbase_mail.drafts
+    where mailbox = ${mailbox} and strpos(lower(concat_ws(' ', payload->>'subject', payload->>'to', payload->>'body')), ${query}) > 0
+    ${page} order by updated_at desc, id desc limit 41`;
+  return { messages: rows.slice(0, 40), next: rows.length > 40 ? rows[39].id : null };
+}
+
+async function manageDraft(mailbox, id, method, input) {
+  if (!uuid.test(id ?? "")) throw new HttpError(400, "Invalid draft.");
+  if (method === "GET") {
+    const [draft] = await sql`select payload, revision from wnbase_mail.drafts where mailbox = ${mailbox} and id = ${id}`;
+    if (!draft) throw new HttpError(404, "Draft unavailable.");
+    return draft;
+  }
+  if (!Number.isSafeInteger(input.revision) || input.revision < 0) throw new HttpError(400, "Invalid draft revision.");
+  if (method === "discard") {
+    const [deleted] = await sql`delete from wnbase_mail.drafts where mailbox = ${mailbox} and id = ${id}
+      and revision = ${input.revision} returning id`;
+    if (!deleted) throw new HttpError(409, "This draft changed elsewhere. Reopen it from Drafts.");
+    return { ok: true };
+  }
+  const { payload } = input;
+  const fields = ["to", "cc", "bcc", "subject", "body"];
+  if (!payload || !uuid.test(payload.id ?? "") || fields.some((key) => typeof payload[key] !== "string") ||
+      payload.subject.length > 260 || payload.body.length > 100_000 ||
+      fields.slice(0, 3).some((key) => payload[key].length > 3000) ||
+      [payload.replyId, payload.forwardId].some((id) => id && !uuid.test(id))) {
+    throw new HttpError(400, "Invalid draft.");
+  }
+  const data = Object.fromEntries(fields.map((key) => [key, payload[key]]));
+  Object.assign(data, { id: payload.id, replyId: payload.replyId ?? null, forwardId: payload.forwardId ?? null,
+    files: composeFiles(payload.files) });
+  const [saved] = input.revision === 0
+    ? await sql`insert into wnbase_mail.drafts (mailbox, id, payload) values (${mailbox}, ${id}, ${sql.json(data)})
+        on conflict do nothing returning revision`
+    : await sql`update wnbase_mail.drafts set payload = ${sql.json(data)}, revision = revision + 1,
+        updated_at = now() where mailbox = ${mailbox} and id = ${id}
+        and revision = ${input.revision} returning revision`;
+  if (!saved) throw new HttpError(409, "This draft changed elsewhere. Reopen it from Drafts.");
+  return saved;
+}
+
+const actionFields = { trash: "trashed_at", archive: "archived_at", unarchive: "archived_at", unread: "read_at" };
+
+async function bulkAction(mailbox, input) {
+  const { ids, action, messageOnly } = input;
+  if (!Object.hasOwn(actionFields, action) || !Array.isArray(ids) || !ids.length || ids.length > 40 ||
+      ids.some((id) => !uuid.test(id))) throw new HttpError(400, "Select up to 40 conversations.");
+  const field = sql(actionFields[action]);
+  const set = ["trash", "archive"].includes(action);
+  const selection = messageOnly === true ? sql`id = any(${ids}::uuid[])` : sql`${conversationKey()} in (
+    select ${conversationKey()} from wnbase_mail.messages where mailbox = ${mailbox}
+      and id = any(${ids}::uuid[]) and trashed_at is null
+  )`;
+  return await sql.begin(async (tx) => {
+    await tx`delete from wnbase_mail.action_undo where mailbox = ${mailbox} and expires_at <= now()`;
+    const changes = await tx`with originals as (
+      select id, ${field}::text as previous from wnbase_mail.messages
+      where mailbox = ${mailbox} and trashed_at is null and (${action === "trash"} or folder = 'inbox')
+        and (${set} and ${field} is null or not ${set} and ${field} is not null)
+        and ${selection}
+      order by id for update
+    )
+    update wnbase_mail.messages as messages set ${field} = case when ${set} then now() else null end
+      from originals where messages.id = originals.id
+      returning messages.id, originals.previous, messages.${field}::text as applied`;
+    if (!changes.length) return { undo: null };
+    const [record] = await tx`insert into wnbase_mail.action_undo (mailbox, action, changes)
+      values (${mailbox}, ${action}, ${sql.json(changes)}) returning id`;
+    return { undo: record.id };
+  });
+}
+
+async function undoAction(mailbox, id) {
+  if (!uuid.test(id ?? "")) throw new HttpError(400, "Invalid undo.");
+  return await sql.begin(async (tx) => {
+    const [record] = await tx`delete from wnbase_mail.action_undo where mailbox = ${mailbox}
+      and id = ${id} and expires_at > now() returning action, changes`;
+    if (!record) throw new HttpError(404, "Undo expired.");
+    const field = sql(actionFields[record.action]);
+    await tx`update wnbase_mail.messages as messages set ${field} = changes.previous
+      from jsonb_to_recordset(${sql.json(record.changes)}) as changes(id uuid, previous timestamptz, applied timestamptz)
+      where messages.mailbox = ${mailbox} and messages.id = changes.id
+        and messages.${field} is not distinct from changes.applied`;
+    return { ok: true };
+  });
+}
+
 async function sendMessage(mailbox, input) {
   const { id, replyId, forwardId } = input;
   const subject = String(input.subject ?? "").trim();
   const body = String(input.body ?? "");
-  const to = Array.isArray(input.to) ? [...new Set(input.to.map(bareAddress))] : [];
-  if (!uuid.test(id ?? "") || !to.length || to.length > 10 || to.includes(null) ||
+  const to = addresses(input.to);
+  const copy = addresses(input.cc);
+  const blindCopy = addresses(input.bcc);
+  const cc = copy.filter((email) => !to.includes(email));
+  const bcc = blindCopy.filter((email) => !to.includes(email) && !cc.includes(email));
+  if (!uuid.test(id ?? "") || !to.length || to.length + cc.length + bcc.length > 10 ||
+      [...to, ...copy, ...blindCopy].includes(null) ||
       (replyId && forwardId) || !subject || subject.length > 260 || /[\r\n]/.test(subject) || !body.trim() || body.length > 100_000) {
     throw new HttpError(400, "Enter a valid recipient, subject, and message.");
   }
   const [existing] = await sql`select id from wnbase_mail.messages where
     mailbox = ${mailbox} and folder = 'sent' and delivery_key = ${id}`;
   if (existing) return existing;
+
+  if (input.revision > 0) {
+    const [saved] = await sql`select id from wnbase_mail.drafts where mailbox = ${mailbox}
+      and id = ${input.draftId} and revision = ${input.revision} and payload->>'id' = ${id}`;
+    if (!saved) throw new HttpError(409, "This draft changed elsewhere. Reopen it from Drafts.");
+  }
 
   const headers = {};
   if (replyId) {
@@ -258,24 +412,37 @@ async function sendMessage(mailbox, input) {
     }
   }
   const source = forwardId ? await readMessage(mailbox, forwardId) : null;
-  const files = await forwardAttachments(source?.attachments ?? []);
+  const outgoing = composeFiles(input.files);
+  const savedFiles = await saveOutgoingFiles(mailbox, id, outgoing);
+  const files = [...await forwardAttachments(source?.attachments ?? []),
+    ...outgoing.map((file) => ({ filename: file.name, content: file.content }))];
   const delivery = await resend("/emails", {
     from: mailbox, reply_to: mailbox, to, subject, text: body, headers,
+    ...(cc.length ? { cc } : {}), ...(bcc.length ? { bcc } : {}),
     ...(files.length ? { attachments: files } : {}),
   }, "send/" + mailbox + "/" + id);
   const providerId = uuid.test(delivery.id ?? "") ? delivery.id : null;
   const sentMessageId = normalizeMessageId(delivery.message_id) ??
     (providerId ? await fetchSentMessageId(providerId) : null);
   const [sent] = await sql`insert into wnbase_mail.messages
-    (mailbox, folder, delivery_key, from_address, recipients, subject, body, attachments, message_id, refs, read_at)
-    values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${subject}, ${body},
-      ${sql.json(source?.attachments ?? [])}, ${sentMessageId}, ${headers.References ?? null}, now())
+    (mailbox, folder, delivery_key, from_address, recipients, cc, bcc, subject, body, attachments, message_id, refs, read_at)
+    values (${mailbox}, 'sent', ${id}, ${mailbox}, ${to}, ${cc}, ${bcc}, ${subject}, ${body},
+      ${sql.json([...(source?.attachments ?? []), ...savedFiles])}, ${sentMessageId}, ${headers.References ?? null}, now())
     on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
     returning id`;
   if (!sentMessageId && providerId && typeof EdgeRuntime !== "undefined") {
     EdgeRuntime.waitUntil(completeSentMessageId(mailbox, sent.id, providerId).catch((error) => {
       console.error("Could not save outbound Message-ID", error.name);
     }));
+  }
+  return sent;
+}
+
+async function sendAndCloseDraft(mailbox, input) {
+  const sent = await sendMessage(mailbox, input);
+  if (uuid.test(input.draftId ?? "") && Number.isSafeInteger(input.revision)) {
+    await sql`delete from wnbase_mail.drafts where mailbox = ${mailbox} and id = ${input.draftId}
+      and revision = ${input.revision} and payload->>'id' = ${input.id}`;
   }
   return sent;
 }
@@ -440,9 +607,9 @@ async function receive(request) {
       if (parent) chain = [...new Set([...referenceIds(parent.refs), ...refs])];
     }
     const [entry] = await sql`insert into wnbase_mail.messages
-      (mailbox, folder, delivery_key, from_address, recipients, subject, body, reply_to,
+      (mailbox, folder, delivery_key, from_address, recipients, cc, subject, body, reply_to,
        message_id, refs, attachments, forward_to)
-      values (${mailbox.address}, 'inbox', ${emailId}, ${sender}, ${email.to ?? []},
+      values (${mailbox.address}, 'inbox', ${emailId}, ${sender}, ${email.to ?? []}, ${addresses(email.cc).filter(Boolean)},
         ${subject}, ${body}, ${replyTo}, ${receivedId},
         ${chain.join(" ") || null}, ${sql.json(attachments)}, ${mailbox.forward_to})
       on conflict (mailbox, folder, delivery_key) do update set delivery_key = excluded.delivery_key
@@ -479,9 +646,17 @@ Deno.serve(async (request) => {
     if (method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     const openingMailbox = path === "/me" && method === "GET";
     const mailbox = await mailboxFor(request, openingMailbox);
-    if (openingMailbox) return json({ mailbox, features: { mailboxActions: true } });
+    if (openingMailbox) return json({ mailbox, features: { mailboxActions: true, composerTools: true } });
     if (path === "/messages" && method === "GET") return json(await listMessages(mailbox, searchParams));
-    if (path === "/send" && method === "POST") return json(await sendMessage(mailbox, await request.json()));
+    if (path === "/send" && method === "POST") return json(await sendAndCloseDraft(mailbox, await request.json()));
+    if (path === "/drafts" && method === "GET") return json(await listDrafts(mailbox, searchParams));
+    const draftPath = path.match(/^\/drafts\/([^/]+)(\/discard)?$/);
+    if (draftPath && (method === "POST" || (method === "GET" && !draftPath[2]))) {
+      return json(await manageDraft(mailbox, draftPath[1], draftPath[2] ? "discard" : method,
+        method === "POST" ? await request.json() : null));
+    }
+    if (path === "/messages/actions" && method === "POST") return json(await bulkAction(mailbox, await request.json()));
+    if (path === "/messages/undo" && method === "POST") return json(await undoAction(mailbox, (await request.json()).id));
     if (path === "/forwarding" && method === "GET") return json(await forwardingSettings(mailbox));
     if (path === "/forwarding/request" && method === "POST") return json(await requestForwarding(mailbox, await request.json()));
     if (path === "/forwarding/verify" && method === "POST") return json(await verifyForwarding(mailbox, await request.json()));

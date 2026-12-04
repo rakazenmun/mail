@@ -182,3 +182,20 @@ textarea { display: block; resize: vertical; width: 100%; min-height: 160px; pad
 }
 .conversation-card .message-header { padding-top: 0; }
 .conversation-card .message-actions > :last-child { margin-left: auto; }
+
+.mail-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; flex: 0 0 auto; }
+.conversation-card .message-header:has(.mail-avatar) { justify-content: initial; align-items: start; }
+.conversation-card .message-header .message-addresses { flex: 1; }
+.selectable-row { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; }
+.selectable-row > input { justify-self: center; }
+.bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.bulk-toolbar .outline { padding: 4px 8px; }
+#undo { margin-left: 10px; color: inherit; background: transparent; border: 0; text-decoration: underline; }
+#editor .editor-fields { display: flex; flex-direction: column; overflow: auto; }
+#editor .editor-fields textarea { flex: 1 0 140px; }
+.compose-files-label { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0; }
+.draft-files { padding: 0; margin: 0; list-style: none; }
+.draft-files li { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .folders { flex-wrap: wrap; }
+}

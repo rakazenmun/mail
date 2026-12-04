@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <title>WNBase Mail</title>
-  <link rel="stylesheet" href="./mail.css?v=conversation-reader">
-  <script type="module" src="./mail.mjs?v=conversation-reader"></script>
+  <link rel="stylesheet" href="./mail.css?v=mail-tools">
+  <script type="module" src="./mail.mjs?v=mail-tools"></script>
 </head>
 <body>
   <main id="auth" class="auth">
@@ -25,6 +25,8 @@
       <div class="folders">
         <button class="folder" data-folder="inbox" aria-current="page">Inbox</button>
         <button class="folder" data-folder="sent">Sent</button>
+        <button class="folder" data-folder="drafts" hidden>Drafts</button>
+        <button class="folder" data-folder="all" hidden>All Mail</button>
         <button class="folder" data-folder="trash" hidden>Trash</button>
       </div>
       <div class="account">
@@ -46,6 +48,12 @@
           <button id="refresh" class="outline">Refresh</button>
         </div>
         <input id="search" type="search" aria-label="Search mail" placeholder="Search mail" autocomplete="off">
+        <div id="bulk-toolbar" class="bulk-toolbar" hidden>
+          <label><input id="select-page" type="checkbox"> Select</label>
+          <button id="bulk-archive" class="outline" disabled>Archive</button>
+          <button id="bulk-trash" class="outline" disabled>Trash</button>
+          <button id="bulk-unread" class="outline" disabled>Mark unread</button>
+        </div>
       </header>
       <div id="messages" class="messages" aria-label="Messages"></div>
       <button id="more" class="outline more" hidden>Load more</button>
@@ -58,7 +66,10 @@
         <div id="conversation-messages" aria-label="Conversation messages"></div>
       </article>
     </section>
-    <output id="notice" class="notice" aria-live="polite" hidden></output>
+    <div id="notice" class="notice" hidden>
+      <span id="notice-text" role="status"></span>
+      <button id="undo" type="button" hidden>Undo</button>
+    </div>
   </div>
   <dialog id="editor" aria-labelledby="editor-title">
     <form id="write">
@@ -67,13 +78,21 @@
         <button id="close-editor" type="button" aria-label="Close compose">×</button>
       </header>
       <div class="editor-fields">
-        <div class="field"><span>From</span><span id="from"></span></div>
+        <div class="field"><span>From</span><img id="from-avatar" class="mail-avatar" alt="" width="26" height="26" hidden><span id="from"></span></div>
         <label class="field"><span>To</span><input id="to" required autocomplete="off" placeholder="Separate addresses with commas"></label>
+        <label class="field" id="cc-row" hidden><span>Cc</span><input id="cc" maxlength="3000" autocomplete="off" placeholder="Separate addresses with commas"></label>
+        <label class="field" id="bcc-row" hidden><span>Bcc</span><input id="bcc" maxlength="3000" autocomplete="off" placeholder="Separate addresses with commas"></label>
         <label class="field"><span>Subject</span><input id="draft-subject" required maxlength="260"></label>
         <textarea id="draft-body" aria-label="Message" required maxlength="100000" placeholder="Write your message"></textarea>
+        <div id="compose-attachments" hidden>
+          <label class="compose-files-label">Attach files <input id="attach-files" type="file" multiple></label>
+          <ul id="draft-files" class="draft-files" aria-label="Outgoing attachments"></ul>
+        </div>
       </div>
       <footer class="editor-footer">
         <button id="send" type="submit" class="primary">Send</button>
+        <button id="discard-draft" class="outline" type="button" hidden>Discard draft</button>
+        <p id="draft-status" class="muted" role="status"></p>
         <p id="forward-files" class="muted" hidden></p>
         <p id="send-error" role="status"></p>
       </footer>
